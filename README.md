@@ -46,6 +46,33 @@
 
 ---
 
+## 主流 TACZ 附属与渲染模组兼容性
+
+本模组仅通过 **2 个可选 Mixin（`require = 0`）** 与 Forge `ScreenEvent.Opening` / `RenderHandEvent` 接入，`ZtRefitScreen` 继承自原版 `GunRefitScreen`，不修改 TACZ 服务端/客户端装卸发包协议，也不触碰枪械工作台（`GunSmithTableScreen`），因此对绝大多数 TACZ 附属模组天然友好。
+
+### TACZ 附属模组
+
+| 模组 | 状态 | 兼容性说明 |
+| :--- | :---: | :--- |
+| **TACZ 本体**（1.1.4+ / 1.2.0-hotfix） | ✅ 完整兼容 | 原生支持 1.2.0 瞄准镜增高架（Slot Adapters）、配件变体（Variants）、原厂虚拟配件（Virtual OEM）与原版镭射 HSV 调色滑条；1.1.x 下 1.2.0 专属层通过运行时类检测自动静默降级。 |
+| **TACZ Addon**（`taczaddon` 1.x / 2.x） | ✅ 专项桥接 | 内置 `LiberateBridge` 软依赖反射桥：兼容 1.x/2.x「随意配件」、2.x「配件解锁制（`taczaddon:unlocked_attachments`）」及 2.x 外部容器/精妙背包改装来源快照；版本符号变更时自动退回原生路径。 |
+| **TaCZ Tweaks**（`tacztweaks` 3.x） | ✅ 已实机验证 | 其改枪权限/缴械/冒险模式限制在按键与网络包层生效，与本模组完全协同；其 `dynamic_attachment_slots` 与本模组按枪械支持槽位动态排布的逻辑一致，无 Mixin 冲突。 |
+| **GunsmithLib**（`gunsmithlib` 7.x） | ✅ 已实机验证 | 核查 `MixinGunItemRendererWrapper` 与 `MixinFirstPersonRenderEventHandler` 均与本模组注入点零重叠；扩展属性、Lua 脚本枪械与依赖 GunsmithLib 的枪包均正常改装与预览。 |
+| **TaCZ Additions**（`taczadditions` 1.3.x） | ✅ 已实机验证 | 镭射开关、自由瞄准、可变倍率等功能与本模组无冲突，装卸配件沿用 TACZ 原生网络包。 |
+| **LesRaisins Tactical**（`lrtactical`） | ✅ 已实机验证 | 仅作用于枪械工作台、战术近战与投掷物，不干涉改装界面。 |
+| **TaCZ First to Third / TaCZ View / Shoulder Surfing** | ✅ 已实机验证 | 分别作用于第三人称渲染与视角插件，与本模组的模型级 `PoseStack` 轨道相机互不干扰。 |
+| **TaCZ Blueprints / Slings / Labs / Presence / Gun Lights / Gunfire Overhaul / Immersive Ballistic / Pillagers Gun** | ✅ 已实机验证 | 作用于蓝图工作台、枪带、准星、光效、弹道与生物 AI，同屏实机测试零报错。 |
+| **TaCZ: Fire Control Extension（火控扩展）** | ✅ 兼容 | 依托 GunsmithLib 与标准瞄具槽位协议，不改写 `GunRefitScreen` 界面。 |
+| **其他直接重写 `GunRefitScreen` 或向 `GunRefitScreen#init` 硬插按钮的改枪 UI 模组** | ⚠️ 互斥/受限 | 由于本模组通过 `ScreenEvent.Opening` 接管并重写 `init()`，同类改枪 UI 接管模组会互斥，或往原生 `init()` 硬插的第三方按钮不会显示；可在设置或 `config/z_tweaks-client.toml` 中将 `refit.takeover = false` 临时切回原版改装界面。 |
+
+### 渲染优化、光影与第三方枪包
+
+- **Embeddium / Sodium Extras / Accelerated Rendering / ModernUI**：✅ 已实机验证兼容。所有引导线均通过 `PoseStack` + 原版 `GuiGraphics#fill` 绘制，免疫批处理与字体渲染冲突。
+- **Oculus（Iris）光影**：✅ 兼容。`ScreenBlur` 在执行 3D 世界景深虚化前会自动检测当前绑定 FBO 是否为 `mainRenderTarget`——未开光影时同时启用「世界景深虚化 + 面板 5 点高斯毛玻璃」；开启光影包时自动跳过世界景深 pass 以保护光影 gbuffer，面板高斯毛玻璃仍正常工作（亦可在设置中一键关闭 `blur`）。
+- **第三方自定义枪包**：✅ 广泛兼容。针对非标准骨骼模型内置了幽灵占位节点过滤（屏蔽 TACZ 为缺失骨骼自动生成的 `(0,0,0)` `FunctionalBedrockPart`）与弹匣 3D 网格包围盒中心计算（兼容直弹匣、扩容弹匣与弹鼓），极少数完全缺少定位骨骼的枪包会平滑回退到相对根骨骼布局。
+
+---
+
 ## 自己构建
 
 1. 将对应版本的 TACZ 本体 jar 放入 `libs/` 目录（文件名需与 `gradle.properties` 中的 `tacz_version` 一致）。
