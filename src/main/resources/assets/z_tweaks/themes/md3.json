@@ -3,7 +3,7 @@
   "id": "md3",
   "name_key": "gui.z_tweaks.theme.name.md3",
   "short_name_key": "gui.z_tweaks.theme.short.md3",
-  "order": 1,
+  "order": 2,
   "accent_editable": false,
   "surface": "gradient",
   "corner": 2,

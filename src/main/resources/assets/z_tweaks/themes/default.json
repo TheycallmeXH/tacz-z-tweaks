@@ -3,7 +3,7 @@
   "id": "default",
   "name_key": "gui.z_tweaks.theme.name.default",
   "short_name_key": "gui.z_tweaks.theme.short.default",
-  "order": 0,
+  "order": 1,
   "accent_editable": true,
   "surface": "gradient",
   "corner": 1,

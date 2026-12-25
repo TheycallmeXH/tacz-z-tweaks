@@ -6,9 +6,9 @@ license = "GPL-3.0"
 modId = "z_tweaks"
 version = "${file.jarVersion}"
 displayName = "TACZ: Z-Tweaks"
-authors = "Z-Tweaks contributors"
+authors = "MR1ZK, Z-Tweaks contributors, TheycallmeXH"
 description = '''
-TACZ 附属：接管改装界面，以 GUI 形式提供更好的武器预览、更简单的改装流程与更易阅读的配件简介和参数。
+TACZ 附属：基于 MR1ZK/tacz-z-tweaks（GPL-3.0）二次修改的《逃离塔科夫》风格武器改装界面，支持 3D 骨骼引导线、原版特写镜联动、高斯毛玻璃与 TACZ 1.2.0 增高架/变体。
 '''
 
 [[dependencies.z_tweaks]]

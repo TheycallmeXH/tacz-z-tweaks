@@ -3,7 +3,7 @@
   "id": "win_classic",
   "name_key": "gui.z_tweaks.theme.name.win_classic",
   "short_name_key": "gui.z_tweaks.theme.short.win_classic",
-  "order": 3,
+  "order": 4,
   "accent_editable": false,
   "surface": "solid",
   "corner": 0,

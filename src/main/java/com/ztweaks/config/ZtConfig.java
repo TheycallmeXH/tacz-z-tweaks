@@ -40,6 +40,8 @@ public final class ZtConfig {
 
     // ------------------------------------------------------------------ refit
     public static final ForgeConfigSpec.EnumValue<ProsConsMode> PROS_CONS_MODE;
+    /** 生存模式下是否仅显示已拥有的可用配件（背包 / 外部容器 / 原厂虚拟 / 已装配）。 */
+    public static final ForgeConfigSpec.BooleanValue SURVIVAL_OWNED_ONLY;
     /** 是否接管原生改装界面；关掉即回到 TACZ 原生界面（逃生开关）。 */
     public static final ForgeConfigSpec.BooleanValue TAKEOVER;
     /** 是否启用轨道相机（硬关：关掉后 V 键也开不回来）。 */
@@ -93,6 +95,11 @@ public final class ZtConfig {
                         "DELTA = 自算该配件装到当前枪上带来的增减（默认）",
                         "TACZ_TEXT = 直接复用 TACZ 预拼好的成品文本")
                 .defineEnum("pros_cons_mode", ProsConsMode.DELTA);
+        SURVIVAL_OWNED_ONLY = builder
+                .comment("生存模式下仅显示已拥有的可用配件",
+                        "true = 只显示背包、外部容器、原厂虚拟或当前已装配的配件（默认，列表干净）",
+                        "false = 同时列出该槽位全部兼容配件图鉴，方便浏览与对比属性")
+                .define("survival_owned_only", true);
         TAKEOVER = builder
                 .comment("接管 TACZ 原生改装界面",
                         "false = 打开改装界面时仍是原生 GunRefitScreen（逃生开关）")
@@ -110,9 +117,9 @@ public final class ZtConfig {
         builder.comment("界面外观（见 docs/adr/0008-theme-system-v2.md）").push("look");
         THEME = builder
                 .comment("界面主题 id",
-                        "内置：default（TACZ 青，可调强调色）/ md3 / aero / win_classic",
+                        "内置：tarkov（塔科夫军工，默认）/ default（TACZ 青，可调强调色）/ md3 / aero / win_classic",
                         "资源包可在 assets/<命名空间>/themes/<id>.json 下覆盖或新增主题")
-                .define("theme", "default");
+                .define("theme", "tarkov");
         THEME_ACCENT = builder
                 .comment("默认主题的自定义强调色（0xRRGGBB，默认取 TACZ HUD 的 0x55FFFF）",
                         "只对默认主题生效；压在强调色上的文字会按亮度自动切黑 / 白")

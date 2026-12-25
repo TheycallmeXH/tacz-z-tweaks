@@ -3,51 +3,62 @@ package com.ztweaks.client;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.ztweaks.config.ZtConfig;
 import net.minecraft.client.Minecraft;
+import net.minecraft.util.Mth;
 import org.joml.Matrix4f;
 
 /**
- * 原型（throwaway）：模型级轨道相机的唯一状态源。
- *
- * <p>被 mixin 调用；仅当当前屏幕是 {@link ZtRefitScreen} 时生效，
- * 因此不会影响原生改装界面或任何其它界面。</p>
+ * 模型级轨道相机：
+ * <ul>
+ *   <li><b>概览态（未选中槽位）</b>：默认以 {@link #OVERVIEW_ZOOM} 略微拉远让长步枪首尾完整入镜，
+ *       支持左键旋转、右键平移、滚轮缩放自由审视武器，按 R 或中键平滑复位；</li>
+ *   <li><b>特写改装态（选中任意槽位）</b>：交由 TACZ 原生 {@code RefitTransform} 平滑切至该配件的固定特写视角，
+ *       同时自动把用户手动拖拽偏移归零并温和左移避让右侧抽屉，锁定特写视角不跑偏。</li>
+ * </ul>
  */
 public final class OrbitCamera {
 
-    /** 默认值刻意取单位变换：这样"默认视角"= 原生取景，可直接当对照基线。 */
     public static final float DEFAULT_YAW = 0f;
     public static final float DEFAULT_ROLL = 0f;
-    public static final float DEFAULT_ZOOM = 1f;
+    /** 概览默认缩放：适度拉远至约 86% 尺寸，长步枪首尾完整入镜。 */
+    public static final float OVERVIEW_ZOOM = 1.16f;
+    /** 特写改装态基础缩放：1.0 与 TACZ 各枪包手工调校的配件特写镜头完全契合。 */
+    public static final float CLOSEUP_ZOOM = 1.0f;
 
     private static float yaw = DEFAULT_YAW;
     private static float roll = DEFAULT_ROLL;
-    private static float zoom = DEFAULT_ZOOM;
-
-    /** 平移（模型空间的横向/纵向偏移，单位=格）。右键拖拽改这两个值。 */
+    private static float zoom = OVERVIEW_ZOOM;
     private static float offsetX = 0f;
     private static float offsetY = 0f;
 
-    /** 平移上限（格）：防止把枪拖出画面找不回来。 */
-    private static final float PAN_LIMIT = 3f;
+    /** 右侧抽屉展开时附带的视图空间避让左移（0 = 概览居中，负值 = 向左微移避让抽屉）。 */
+    private static float drawerShiftX = 0f;
+    /** 是否处于固定配件特写模式（为 true 时锁定旋转/平移，避免破坏特写构图）。 */
+    private static boolean closeupLocked = false;
 
-    /** V 键开关：关掉后就是纯原生取景，用来做"开/关"对照。 */
+    /** 平滑归位动画（220ms cubic ease-out）。 */
+    private static final long RESET_DURATION_NS = 220_000_000L;
+    private static boolean resetting = false;
+    private static long resetStartNs = 0L;
+    private static float resetFromYaw;
+    private static float resetFromRoll;
+    private static float resetFromZoom;
+    private static float resetFromX;
+    private static float resetFromY;
+    private static float resetTargetZoom = OVERVIEW_ZOOM;
+
+    private static final float PAN_LIMIT = 2.5f;
     private static boolean enabled = true;
-
-    /** mixin 命中计数：界面上显示它，用一张截图就能证明注入成功与否。 */
     private static int applyCount = 0;
-
-    /** 上一帧实际使用的枢轴（模型空间，格）。诊断 HUD 读数用，确认配置真的生效了。 */
     private static float lastPivotX = 0f;
     private static float lastPivotY = 0f;
+
+    private static final Matrix4f SCRATCH_CAM = new Matrix4f();
+    private static final Matrix4f SCRATCH_PIVOT = new Matrix4f();
+    private static final Matrix4f SCRATCH_PAN = new Matrix4f();
 
     private OrbitCamera() {
     }
 
-    /**
-     * 三个条件缺一不可：配置没硬关、V 键没临时关、当前是自家界面。
-     *
-     * <p>{@link ZtConfig#ORBIT_CAMERA} 是<b>硬关</b>——关掉后连 V 键都开不回来，
-     * 与 V 键"临时对照一下"是两件事，混在一起会让 V 的行为不可预测。</p>
-     */
     public static boolean active() {
         return ZtConfig.ORBIT_CAMERA.get() && enabled
                 && Minecraft.getInstance().screen instanceof ZtRefitScreen;
@@ -61,16 +72,18 @@ public final class OrbitCamera {
         enabled = !enabled;
     }
 
+    public static boolean isCloseupLocked() {
+        return closeupLocked;
+    }
+
     public static int applyCount() {
         return applyCount;
     }
 
-    /** 上一帧实际使用的枢轴 X（模型空间，格）。 */
     public static float lastPivotX() {
         return lastPivotX;
     }
 
-    /** 上一帧实际使用的枢轴 Y（模型空间，格）。 */
     public static float lastPivotY() {
         return lastPivotY;
     }
@@ -95,29 +108,53 @@ public final class OrbitCamera {
         return offsetY;
     }
 
-    /**
-     * 绕武器自身长轴（模型空间 Z 轴）滚转（左键上下拖）。
-     *
-     * <p>取模而非 clamp：绕长轴是 SO(2) 自由度，clamp 到 ±179° 会砍掉一半可达姿态，
-     * 而且"转到头拖不动"看着像 bug。当前实现没有任何角度插值，两种写法代价相同；
-     * 将来若要加平滑，必须先做最短角差处理（{@code Mth.wrapDegrees(to - from)}）。</p>
-     */
+    /** 设置右侧抽屉展开带来的轻微左移避让。 */
+    public static void setDrawerShiftX(float shiftX) {
+        drawerShiftX = shiftX;
+    }
+
+    /** 切换是否进入固定配件特写模式：进入/退出时平滑归位到对应标准缩放与零偏转。 */
+    public static void setCloseupLocked(boolean locked) {
+        if (closeupLocked == locked) {
+            return;
+        }
+        closeupLocked = locked;
+        smoothResetTo(locked ? CLOSEUP_ZOOM : OVERVIEW_ZOOM);
+    }
+
+    /** 当前是否偏离概览/特写默认视角（用于显示「复位视角」按钮）。 */
+    public static boolean isDisplaced() {
+        if (closeupLocked || !ZtConfig.ORBIT_CAMERA.get() || !enabled) {
+            return false;
+        }
+        return Math.abs(Mth.wrapDegrees(yaw)) > 1.2f
+                || Math.abs(Mth.wrapDegrees(roll)) > 1.2f
+                || Math.abs(offsetX) > 0.02f
+                || Math.abs(offsetY) > 0.02f
+                || Math.abs(zoom - OVERVIEW_ZOOM) > 0.04f;
+    }
+
     public static void rotateRoll(float degrees) {
-        roll = (roll + degrees) % 360f;
+        if (closeupLocked) {
+            return;
+        }
+        resetting = false;
+        roll = Mth.wrapDegrees(roll + degrees);
     }
 
-    /** 绕武器自身竖直轴（模型空间 Y 轴）环绕（左键左右拖）。 */
     public static void rotateY(float degrees) {
-        yaw = (yaw + degrees) % 360f;
+        if (closeupLocked) {
+            return;
+        }
+        resetting = false;
+        yaw = Mth.wrapDegrees(yaw + degrees);
     }
 
-    /**
-     * 纯平移（右键拖）：只挪位置，不改朝向。
-     *
-     * <p>第一个参数 = 左右（对应鼠标左右移动），第二个参数 = 上下；
-     * 单位=格，作用在视图空间，所以"参数变大"就是武器往右（/上）走。</p>
-     */
     public static void pan(float dx, float dy) {
+        if (closeupLocked) {
+            return;
+        }
+        resetting = false;
         offsetX = clamp(offsetX + dx);
         offsetY = clamp(offsetY + dy);
     }
@@ -127,63 +164,99 @@ public final class OrbitCamera {
     }
 
     public static void addZoom(float delta) {
-        zoom = Math.max(0.4f, Math.min(3.0f, zoom + delta));
+        if (closeupLocked) {
+            return;
+        }
+        resetting = false;
+        zoom = Math.max(0.45f, Math.min(2.8f, zoom + delta));
     }
 
+    /** 立即复位到概览标准视角。 */
     public static void reset() {
+        resetting = false;
+        closeupLocked = false;
         yaw = DEFAULT_YAW;
         roll = DEFAULT_ROLL;
-        zoom = DEFAULT_ZOOM;
+        zoom = OVERVIEW_ZOOM;
         offsetX = 0f;
         offsetY = 0f;
+        drawerShiftX = 0f;
     }
 
-    /**
-     * 在 TACZ 应用完改装取景变换之后，追加"环绕 + 滚转 + 缩放"、前置"平移"。
-     *
-     * <p><b>轴向</b>：注入点处模型空间三轴在屏幕上的指向是 X≈视线方向、Y≈屏幕竖直（+Y 向下）、
-     * Z≈屏幕水平（+Z 向右）。枪械的长轴（枪管）就是模型 Z 轴 —— 枪口在 −Z，屏幕上朝左。
-     * 所以左右拖绕 Y 轴（环绕）、上下拖绕 Z 轴（绕枪管滚转）。</p>
-     *
-     * <p><b>枢轴</b>：追加的矩阵作用在链尾局部坐标上，枢轴默认是模型空间原点 (0,0,0)，
-     * 而原点换算回基岩坐标是 (0,24,0) —— <b>悬在枪身上方约 1 格</b>，直接绕它转就成了
-     * "绕一个外部的点翻筋斗"。所以这里再套一层共轭 {@code T(p)·R·T(−p)}，把枢轴搬到
-     * 根骨骼所在的高度，也就是枪身长轴上。{@code pivotX/pivotY} 由调用方从
-     * {@code BedrockGunModel.getRootNode()} 取（单位为基岩像素，需 /16）。</p>
-     *
-     * <p><b>平移</b>：不能同样追加在模型空间里 —— 注入点之前 TACZ 已经叠了
-     * {@code Rz(180°)}（基岩模型上下颠倒）和改装取景矩阵，
-     * 模型自身的 X/Y 轴并不等于屏幕的左右/上下，追加会导致"鼠标左右拖，枪却往别处跑"。
-     * 所以平移改为**前置**到当前 pose 上（{@code T·P}），它落在**视图/手持空间**：
-     * X = 屏幕左右、Y = 屏幕上下（见 {@code GunItemRendererWrapper#cacheMuzzlePosition}
-     * 把 {@code pose.m30/m31} 直接当作相对摄像机中心的横纵偏移）。
-     * 这样平移也不受上面旋转的影响：转过枪之后再平移，依然是纯屏幕上的挪动。</p>
-     */
+    /** 平滑归位到当前模式的默认视角（概览或特写）。 */
+    public static void smoothReset() {
+        smoothResetTo(closeupLocked ? CLOSEUP_ZOOM : OVERVIEW_ZOOM);
+    }
+
+    private static void smoothResetTo(float targetZoom) {
+        if (ZtConfig.MOTION.get() == ZtConfig.Motion.OFF) {
+            resetting = false;
+            yaw = DEFAULT_YAW;
+            roll = DEFAULT_ROLL;
+            zoom = targetZoom;
+            offsetX = 0f;
+            offsetY = 0f;
+            return;
+        }
+        resetFromYaw = Mth.wrapDegrees(yaw);
+        resetFromRoll = Mth.wrapDegrees(roll);
+        resetFromZoom = zoom;
+        resetFromX = offsetX;
+        resetFromY = offsetY;
+        resetTargetZoom = targetZoom;
+        resetStartNs = System.nanoTime();
+        resetting = true;
+    }
+
+    /** 每帧推进平滑归位插值。 */
+    public static void tickAnimation() {
+        if (!resetting) {
+            return;
+        }
+        float t = Math.min(1f, (System.nanoTime() - resetStartNs) / (float) RESET_DURATION_NS);
+        float eased = 1f - (1f - t) * (1f - t) * (1f - t);
+        yaw = Mth.lerp(eased, resetFromYaw, DEFAULT_YAW);
+        roll = Mth.lerp(eased, resetFromRoll, DEFAULT_ROLL);
+        zoom = Mth.lerp(eased, resetFromZoom, resetTargetZoom);
+        offsetX = Mth.lerp(eased, resetFromX, 0f);
+        offsetY = Mth.lerp(eased, resetFromY, 0f);
+        if (t >= 1f) {
+            resetting = false;
+            yaw = DEFAULT_YAW;
+            roll = DEFAULT_ROLL;
+            zoom = resetTargetZoom;
+            offsetX = 0f;
+            offsetY = 0f;
+        }
+    }
+
     public static void applyTo(PoseStack poseStack, float pivotX, float pivotY) {
         if (!active()) {
             return;
         }
+        tickAnimation();
         applyCount++;
         lastPivotX = pivotX;
         lastPivotY = pivotY;
         float scale = 1f / Math.max(zoom, 0.05f);
-        // ① 环绕（Y 轴）+ 绕长轴滚转（Z 轴）+ 缩放，全部绕枪身长轴 —— 模型空间
-        Matrix4f cam = new Matrix4f()
-                .identity()
+        SCRATCH_CAM.identity()
                 .rotateY((float) Math.toRadians(yaw))
                 .rotateZ((float) Math.toRadians(roll))
                 .scale(scale, scale, scale);
-        // ② 把枢轴从模型原点搬到枪身长轴上：T(p)·cam·T(−p)
         if (pivotX != 0f || pivotY != 0f) {
-            cam = new Matrix4f().identity().translate(pivotX, pivotY, 0f)
-                    .mul(cam)
+            SCRATCH_PIVOT.identity()
+                    .translate(pivotX, pivotY, 0f)
+                    .mul(SCRATCH_CAM)
                     .translate(-pivotX, -pivotY, 0f);
+            poseStack.mulPoseMatrix(SCRATCH_PIVOT);
+        } else {
+            poseStack.mulPoseMatrix(SCRATCH_CAM);
         }
-        poseStack.mulPoseMatrix(cam);
-        // ③ 平移 —— 前置到当前 pose，等价于在屏幕上整体挪动武器
-        if (offsetX != 0f || offsetY != 0f) {
+        float totalX = offsetX + drawerShiftX;
+        if (totalX != 0f || offsetY != 0f) {
             Matrix4f pose = poseStack.last().pose();
-            pose.set(new Matrix4f().identity().translate(offsetX, offsetY, 0f).mul(pose));
+            SCRATCH_PAN.identity().translate(totalX, offsetY, 0f).mul(pose);
+            pose.set(SCRATCH_PAN);
         }
     }
 }

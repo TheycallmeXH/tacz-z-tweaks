@@ -3,7 +3,7 @@
   "id": "aero",
   "name_key": "gui.z_tweaks.theme.name.aero",
   "short_name_key": "gui.z_tweaks.theme.short.aero",
-  "order": 2,
+  "order": 3,
   "accent_editable": false,
   "surface": "glass",
   "corner": 2,

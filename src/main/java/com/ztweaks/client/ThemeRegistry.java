@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
@@ -92,24 +93,44 @@ public final class ThemeRegistry {
         return spec != null ? spec.theme() : fallback().theme();
     }
 
-    /** 第 {@code index} 套主题显示名（越界给空串）。 */
+    /** 第 {@code index} 套主题显示名（越界给空串；缺失翻译键时回落格式化 id，避免显示裸 key）。 */
     public static Component displayNameAt(int index) {
         ThemeSpec spec = specAt(index);
-        return spec != null ? spec.theme().displayName() : Component.empty();
+        if (spec == null) {
+            return Component.empty();
+        }
+        ZtTheme theme = spec.theme();
+        return I18n.exists(theme.nameKey()) ? theme.displayName() : Component.literal(formatFallbackId(theme.id()));
     }
 
-    /** 某个 id 的显示名；未知 id 直接显示 id 本身（资源包没带 lang 时的兜底）。 */
+    /** 某个 id 的显示名；未知 id 或缺失翻译时直接显示可读名。 */
     public static Component displayName(String rawId) {
         ensureLoaded();
         ThemeSpec spec = SPECS.get(normalize(rawId));
-        return spec != null ? spec.theme().displayName() : Component.literal(String.valueOf(rawId));
+        if (spec == null) {
+            return Component.literal(formatFallbackId(String.valueOf(rawId)));
+        }
+        ZtTheme theme = spec.theme();
+        return I18n.exists(theme.nameKey()) ? theme.displayName() : Component.literal(formatFallbackId(theme.id()));
     }
 
-    /** 某个 id 的短名（配置屏按钮用）；未知 id 回落到 id 本身。 */
+    /** 某个 id 的短名（配置屏按钮用）；未知 id 或缺失翻译时回落到可读名。 */
     public static Component shortName(String rawId) {
         ensureLoaded();
         ThemeSpec spec = SPECS.get(normalize(rawId));
-        return spec != null ? spec.theme().shortName() : Component.literal(String.valueOf(rawId));
+        if (spec == null) {
+            return Component.literal(formatFallbackId(String.valueOf(rawId)));
+        }
+        ZtTheme theme = spec.theme();
+        return I18n.exists(theme.shortNameKey()) ? theme.shortName() : Component.literal(formatFallbackId(theme.id()));
+    }
+
+    private static String formatFallbackId(String id) {
+        if (id == null || id.isBlank()) {
+            return "";
+        }
+        String clean = id.replace('_', ' ').replace('-', ' ').trim();
+        return clean.isEmpty() ? id : Character.toUpperCase(clean.charAt(0)) + clean.substring(1);
     }
 
     /** 默认主题（强调色复位、无主题可用时的兜底）。 */
@@ -193,20 +214,31 @@ public final class ThemeRegistry {
     private static Map<String, JsonObject> readAll(Map<ResourceLocation, Resource> files) {
         Map<String, JsonObject> raws = new LinkedHashMap<>();
         for (Map.Entry<ResourceLocation, Resource> entry : files.entrySet()) {
+            ResourceLocation location = entry.getKey();
             try (var stream = entry.getValue().open()) {
                 JsonElement element = JsonParser.parseReader(
                         new InputStreamReader(stream, StandardCharsets.UTF_8));
                 if (!element.isJsonObject()) {
-                    LOGGER.warn("Theme file {} is not a JSON object", entry.getKey());
                     continue;
                 }
                 JsonObject object = element.getAsJsonObject();
-                String id = str(object, "id", fileId(entry.getKey()));
+                // 过滤其它模组在 assets/<other_mod>/themes/*.json 中存放的无关主题文件（如 Legendary Tooltips 等）：
+                // 非 z_tweaks 命名空间的 JSON 必须同时声明本模组协议的 "schema"（整数）与 "palette"（对象），
+                // 才视为 Z-Tweaks 资源包主题；否则静默跳过，避免污染主题选择器。
+                boolean ownNamespace = "z_tweaks".equals(location.getNamespace());
+                boolean looksLikeZtTheme = object.has("schema") && object.get("schema").isJsonPrimitive()
+                        && object.has("palette") && object.get("palette").isJsonObject();
+                if (!ownNamespace && !looksLikeZtTheme) {
+                    continue;
+                }
+                String id = str(object, "id", fileId(location));
                 if (raws.putIfAbsent(id, object) != null) {
-                    LOGGER.warn("Duplicate theme id '{}' in {}", id, entry.getKey());
+                    LOGGER.warn("Duplicate theme id '{}' in {}", id, location);
                 }
             } catch (Exception e) {
-                LOGGER.warn("Failed to read theme file {}", entry.getKey(), e);
+                if ("z_tweaks".equals(location.getNamespace())) {
+                    LOGGER.warn("Failed to read theme file {}", location, e);
+                }
             }
         }
         return raws;

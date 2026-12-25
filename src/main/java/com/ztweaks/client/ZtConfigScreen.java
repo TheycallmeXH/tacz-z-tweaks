@@ -50,18 +50,19 @@ public final class ZtConfigScreen extends Screen {
     @Override
     protected void init() {
         this.rows.clear();
-        // 主题是"活动调色板"（ADR-0008）：进这个屏先重扫资源再对一次配置，资源包换过的主题能立刻看到
-        ThemeRegistry.invalidate();
+        // 主题已由资源重载监听器按需失效；这里只做 O(1) 的调色板同步
         ZtUi.refresh();
         addHeader("group.refit");
+        addBool("survival_owned_only", ZtConfig.SURVIVAL_OWNED_ONLY);
         addEnum("pros_cons_mode", ZtConfig.PROS_CONS_MODE, ZtConfig.ProsConsMode.values());
         addBool("takeover", ZtConfig.TAKEOVER);
         addBool("orbit_camera", ZtConfig.ORBIT_CAMERA);
         addBool("virtual_assembly", ZtConfig.VIRTUAL_ASSEMBLY);
 
-        // 外观：主题在这里也能换（不开改装界面时的入口），与左上角那颗按钮读写同一项
+        // 外观：主题、默认主题强调色、动效与毛玻璃全部统一收进设置屏
         addHeader("group.look");
         addTheme();
+        addAccentColor();
         addEnum("motion", ZtConfig.MOTION, ZtConfig.Motion.values());
         addBool("blur", ZtConfig.BLUR);
 
@@ -99,8 +100,7 @@ public final class ZtConfigScreen extends Screen {
     }
 
     /**
-     * 主题行：值显示成 lang 里的短名 —— 主题 id 对玩家没意义，{@code win_classic} 那种更没意义。
-     * 列表来自主题注册表（可被资源包新增），改完立刻刷新活动调色板，回去开改装界面就是新主题。
+     * 主题行：列表来自主题注册表（可被资源包新增），改完立刻刷新活动调色板并重建强调色控件状态。
      */
     private void addTheme() {
         List<String> ids = ThemeRegistry.ids();
@@ -108,13 +108,44 @@ public final class ZtConfigScreen extends Screen {
             return;
         }
         String current = ThemeRegistry.resolve(ZtConfig.THEME.get()).theme().id();
-        addRow(CycleButton.<String>builder(ThemeRegistry::shortName)
+        addRow(CycleButton.<String>builder(ThemeRegistry::displayName)
                 .withValues(ids)
                 .withInitialValue(current)
                 .create(0, 0, 310, 20, label("theme"), (btn, id) -> {
                     ZtConfig.THEME.set(id);
                     ZtUi.refresh();
                 }));
+    }
+
+    /** 默认主题自定义强调色（#RRGGBB 输入框 + 恢复出厂色按钮）。 */
+    private void addAccentColor() {
+        EditBox box = new EditBox(this.font, 0, 0, 114, 20, label("accent"));
+        box.setMaxLength(7);
+        box.setValue(String.format("#%06X", ZtConfig.THEME_ACCENT.get() & 0xFFFFFF));
+        box.setResponder(text -> {
+            String hex = text.trim();
+            if (hex.startsWith("#")) {
+                hex = hex.substring(1);
+            }
+            if (hex.length() == 6) {
+                try {
+                    int rgb = Integer.parseInt(hex, 16);
+                    ZtConfig.THEME_ACCENT.set(rgb);
+                    ZtUi.refresh();
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        });
+        Button labelBtn = Button.builder(label("accent"), b -> {
+        }).bounds(0, 0, 108, 20).build();
+        labelBtn.active = false;
+        Button resetBtn = Button.builder(Component.translatable("gui.z_tweaks.theme.accent_reset"), b -> {
+            int factory = ThemeRegistry.defaultTheme().accent() & 0xFFFFFF;
+            ZtConfig.THEME_ACCENT.set(factory);
+            box.setValue(String.format("#%06X", factory));
+            ZtUi.refresh();
+        }).bounds(0, 0, 76, 20).build();
+        addRow(labelBtn, box, resetBtn);
     }
 
     private void addBool(String id, ForgeConfigSpec.BooleanValue spec) {

@@ -1,10 +1,24 @@
 package com.ztweaks.client;
 
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.BufferUploader;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.Tesselator;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.math.Axis;
+import com.tacz.guns.api.item.attachment.AttachmentType;
 import com.ztweaks.config.ZtConfig;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.resources.ResourceLocation;
+import org.joml.Matrix4f;
+import org.lwjgl.opengl.GL14;
+
+import java.util.Locale;
 
 /**
  * 自绘界面的调色板与绘制原语。
@@ -296,9 +310,19 @@ public final class ZtUi {
         graphics.fillGradient(x + w - r, y + r, x + w, y + h - r, top, bottom);
     }
 
-    /** 圆角描边，与 {@link #roundedFill} 配套（同样缺角，否则边框会比填充多出一角）。 */
+    /** 圆角描边，与 {@link #roundedFill} 配套（r=0 时画闭合直角，r>0 才切角）。 */
     public static void roundedBorder(GuiGraphics graphics, int x, int y, int w, int h, int color) {
+        if (w <= 0 || h <= 0 || (color >>> 24) == 0) {
+            return;
+        }
         int r = Math.max(0, Math.min(CORNER, Math.min(w, h) / 2));
+        if (r == 0) {
+            graphics.fill(x, y, x + w, y + 1, color);
+            graphics.fill(x, y + h - 1, x + w, y + h, color);
+            graphics.fill(x, y + 1, x + 1, y + h - 1, color);
+            graphics.fill(x + w - 1, y + 1, x + w, y + h - 1, color);
+            return;
+        }
         if (r > 1) {
             // 半径大于 1 时，角上多出来的那一小段用逐行收窄来处理，保证边框跟着圆角走。
             for (int i = 0; i < r; i++) {
@@ -325,19 +349,21 @@ public final class ZtUi {
      * 全部是画在底色之上的像素，不碰布局、不碰命中。</p>
      */
     public static void panel(GuiGraphics graphics, int x, int y, int w, int h) {
-        boolean glassBlur = SURFACE == ZtTheme.Surface.GLASS && blurReady;
-        if (SURFACE == ZtTheme.Surface.GLASS) {
+        boolean frosted = blurReady && activeBlur.enabled() && SURFACE != ZtTheme.Surface.SOLID;
+        if (SURFACE == ZtTheme.Surface.GLASS || frosted) {
             shadow(graphics, x, y, w, h);
         }
-        if (glassBlur) {
+        if (frosted) {
             blurBackdrop(graphics, x, y, w, h);
         }
         if (SURFACE == ZtTheme.Surface.SOLID || PANEL_TOP == PANEL_BOTTOM) {
             roundedFill(graphics, x, y, w, h, PANEL_TOP);
-        } else if (glassBlur) {
-            // 有模糊底时压薄主题色，让背景透出来；0x8C 是"能看见糊、但字仍清楚"的折中
+        } else if (frosted) {
+            // 有高斯毛玻璃底时适度压薄面板色，使模糊后的背景自然透出且文字保持高对比度
+            int topAlpha = SURFACE == ZtTheme.Surface.GLASS ? 0x86 : 0x9C;
+            int botAlpha = SURFACE == ZtTheme.Surface.GLASS ? 0x8C : 0xAE;
             roundedFillGradient(graphics, x, y, w, h,
-                    ZtTheme.withAlpha(PANEL_TOP, 0x8C), ZtTheme.withAlpha(PANEL_BOTTOM, 0x8C));
+                    ZtTheme.withAlpha(PANEL_TOP, topAlpha), ZtTheme.withAlpha(PANEL_BOTTOM, botAlpha));
         } else {
             // 渐变面板也按主题圆角切角：九宫格外框的圆角要能对得上，不然角上会露出方形底色
             roundedFillGradient(graphics, x, y, w, h, PANEL_TOP, PANEL_BOTTOM);
@@ -363,22 +389,64 @@ public final class ZtUi {
         corners(graphics, x, y, w, h);
     }
 
+    /** 当前是否已就绪可用的屏幕空间高斯毛玻璃纹理。 */
+    public static boolean blurActive() {
+        return blurReady && activeBlur.enabled() && SURFACE != ZtTheme.Surface.SOLID;
+    }
+
     /**
-     * 把屏幕空间的小尺寸模糊纹理按面板矩形取样，铺成玻璃底。
-     *
-     * <p>模糊纹理由 {@code ScreenBlur} 每 N 帧从主帧缓冲降采样一次；这里只做“从大图里抠一块”
-     * 的 UV 映射，不重复模糊。{@code blit} 的 u/v 是纹理像素，uWidth/vHeight 才是取样尺寸。</p>
+     * 在指定矩形下方绘制真正的 5 点梅花形（Quincunx）高斯毛玻璃背景：
+     * 使用精确浮点 UV 采样 {@link ScreenBlur} 预平滑的金字塔纹理，并叠加 4 个对角亚像素偏移 + 中心权重，
+     * 无论是大面板还是 28×22 的小浮卡都平滑细腻、零 UV 抖动、零马赛克感。
      */
-    private static void blurBackdrop(GuiGraphics graphics, int x, int y, int w, int h) {
-        float u = x * (float) blurTexW / blurScreenW;
-        float v = y * (float) blurTexH / blurScreenH;
-        float uw = w * (float) blurTexW / blurScreenW;
-        float vh = h * (float) blurTexH / blurScreenH;
+    public static void blurBackdrop(GuiGraphics graphics, int x, int y, int w, int h) {
+        if (!blurReady || blurTexture == null || w <= 0 || h <= 0) {
+            return;
+        }
+        float u0 = x / (float) blurScreenW;
+        float v0 = y / (float) blurScreenH;
+        float u1 = (x + w) / (float) blurScreenW;
+        float v1 = (y + h) / (float) blurScreenH;
+        float du = 1.25f / blurTexW;
+        float dv = 1.25f / blurTexH;
+
+        graphics.flush();
+        Matrix4f mat = graphics.pose().last().pose();
+        RenderSystem.setShader(GameRenderer::getPositionTexShader);
+        RenderSystem.setShaderTexture(0, blurTexture);
+        RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
+
+        // Tap 1 关闭混合直接覆写底层锐利像素（免疫主帧缓冲天空/半透像素 alpha < 1 的透穿问题）
+        RenderSystem.disableBlend();
+        drawBlurQuad(mat, x, y, x + w, y + h, u0 - du, v0 - dv, u1 - du, v1 - dv);
+
+        // Tap 2..5 使用 CONSTANT_ALPHA 做 5 点梅花形等权高斯合成（1/2, 1/3, 1/4, 1/5 → 严格 5×0.2 权重）
         RenderSystem.enableBlend();
+        RenderSystem.blendFunc(GlStateManager.SourceFactor.CONSTANT_ALPHA,
+                GlStateManager.DestFactor.ONE_MINUS_CONSTANT_ALPHA);
+        GL14.glBlendColor(1f, 1f, 1f, 0.5f);
+        drawBlurQuad(mat, x, y, x + w, y + h, u0 + du, v0 - dv, u1 + du, v1 - dv);
+        GL14.glBlendColor(1f, 1f, 1f, 1f / 3f);
+        drawBlurQuad(mat, x, y, x + w, y + h, u0 - du, v0 + dv, u1 - du, v1 + dv);
+        GL14.glBlendColor(1f, 1f, 1f, 0.25f);
+        drawBlurQuad(mat, x, y, x + w, y + h, u0 + du, v0 + dv, u1 + du, v1 + dv);
+        GL14.glBlendColor(1f, 1f, 1f, 0.20f);
+        drawBlurQuad(mat, x, y, x + w, y + h, u0, v0, u1, v1);
+
+        GL14.glBlendColor(1f, 1f, 1f, 1f);
         RenderSystem.defaultBlendFunc();
         RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
-        graphics.blit(blurTexture, x, y, w, h, u, v,
-                Math.max(1, Math.round(uw)), Math.max(1, Math.round(vh)), blurTexW, blurTexH);
+    }
+
+    private static void drawBlurQuad(Matrix4f mat, float x0, float y0, float x1, float y1,
+                                     float u0, float v0, float u1, float v1) {
+        BufferBuilder buf = Tesselator.getInstance().getBuilder();
+        buf.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_TEX);
+        buf.vertex(mat, x0, y1, 0f).uv(u0, v1).endVertex();
+        buf.vertex(mat, x1, y1, 0f).uv(u1, v1).endVertex();
+        buf.vertex(mat, x1, y0, 0f).uv(u1, v0).endVertex();
+        buf.vertex(mat, x0, y0, 0f).uv(u0, v0).endVertex();
+        BufferUploader.drawWithShader(buf.end());
     }
 
     /**
@@ -437,13 +505,13 @@ public final class ZtUi {
         }
     }
 
-    /** 四角 L 形角标：只画短线，不描整圈，避免把小面板挤满。 */
+    /** 四角 L 形角标：精炼 4px 短线，克制且具军工精密仪器质感。 */
     private static void corners(GuiGraphics graphics, int x, int y, int w, int h) {
         if (activeChrome.corners().style() != ThemeChrome.CornerStyle.BRACKETS) {
             return;
         }
-        int len = 6;
-        int color = ZtTheme.withAlpha(ACCENT, 0xCC);
+        int len = 4;
+        int color = ZtTheme.withAlpha(ACCENT, 0xB8);
         graphics.fill(x, y, x + len, y + 1, color);
         graphics.fill(x, y, x + 1, y + len, color);
         graphics.fill(x + w - len, y, x + w, y + 1, color);
@@ -470,8 +538,14 @@ public final class ZtUi {
      * （三套弹层骨架合一已确认不做，这里不碰那部分）。</p>
      */
     public static void popup(GuiGraphics graphics, int x, int y, int w, int h) {
+        boolean frosted = blurActive();
         shadow(graphics, x, y, w, h);
-        roundedFill(graphics, x, y, w, h, MENU_BG);
+        if (frosted) {
+            blurBackdrop(graphics, x, y, w, h);
+            roundedFill(graphics, x, y, w, h, ZtTheme.withAlpha(MENU_BG, 0xB4));
+        } else {
+            roundedFill(graphics, x, y, w, h, MENU_BG);
+        }
         if (SURFACE == ZtTheme.Surface.GLASS) {
             int band = Math.min(20, Math.max(4, h / 3));
             graphics.fillGradient(x + 1, y + 1, x + w - 1, y + band,
@@ -520,8 +594,15 @@ public final class ZtUi {
             borderColor = current.buttonBorder(semantic, hovered);
             textColor = hovered ? current.buttonText() : TEXT;
         }
+        int textY = rect.y() + Math.max(1, (rect.h() - font.lineHeight) / 2 + 1);
         if (buttonSlice(graphics, rect, hovered, enabled)) {
-            graphics.drawCenteredString(font, label, rect.x() + rect.w() / 2, rect.y() + 4, textColor);
+            if (enabled) {
+                int semantic = primary ? GOOD : BAD;
+                // 贴图按钮面保留语义色左标，确保安装（绿）/ 卸下（红）一眼可辨
+                graphics.fill(rect.x() + 1, rect.y() + 2, rect.x() + 3, rect.y() + rect.h() - 2,
+                        ZtTheme.withAlpha(semantic, hovered ? 0xF0 : 0xB0));
+            }
+            graphics.drawCenteredString(font, label, rect.x() + rect.w() / 2, textY, textColor);
             return;
         }
 
@@ -543,7 +624,7 @@ public final class ZtUi {
             }
         }
         roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(), borderColor);
-        graphics.drawCenteredString(font, label, rect.x() + rect.w() / 2, rect.y() + 4, textColor);
+        graphics.drawCenteredString(font, label, rect.x() + rect.w() / 2, textY, textColor);
     }
 
     /** 按钮面贴图：三态有图就画并返回 true；没有图交给调用方的程序化路径。 */
@@ -573,5 +654,386 @@ public final class ZtUi {
         innerBevel(graphics, rect, enabled && hovered);
         roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
                 enabled && hovered ? WHITE_OVERLAY : HAIRLINE);
+    }
+
+    /**
+     * 战术物品格（塔科夫式内凹装备格）：用于配件图标托底、槽位格等，让图标稳稳嵌在军工格子内。
+     */
+    public static void itemCell(GuiGraphics graphics, int x, int y, int size,
+                                boolean active, boolean hovered, boolean blocked) {
+        int bg = blocked ? SHADOW : (active ? ZtTheme.withAlpha(ACCENT, 0x26)
+                : (hovered ? HOVER_OVERLAY : SLOT_BG));
+        roundedFill(graphics, x, y, size, size, bg);
+        // 内凹暗边（上/左）+ 轻微反光（下/右），营造金属装备槽深度
+        graphics.fill(x + 1, y + 1, x + size - 1, y + 2, ZtTheme.withAlpha(0x000000, 0x44));
+        graphics.fill(x + 1, y + 1, x + 2, y + size - 1, ZtTheme.withAlpha(0x000000, 0x30));
+        int border = blocked ? BROKEN_BORDER
+                : (active ? ACCENT : (hovered ? WHITE_OVERLAY : HAIRLINE));
+        roundedBorder(graphics, x, y, size, size, border);
+    }
+
+    /**
+     * 战术微标签（Pill）：展示口径、已装 / 外部容器 / 未解锁等状态，紧凑清晰。
+     */
+    public static int tacticalPill(GuiGraphics graphics, Font font, int x, int y,
+                                   String text, int fg, int border) {
+        int w = font.width(text) + 6;
+        int h = 9;
+        roundedFill(graphics, x, y, w, h, BADGE_BG);
+        roundedBorder(graphics, x, y, w, h, border);
+        graphics.drawString(font, text, x + 3, y + 1, fg, false);
+        return w;
+    }
+
+    /**
+     * 战术属性微进度条（塔科夫检视风格）：暗底槽 + 清晰填充 + 细边框。
+     */
+    public static void statBar(GuiGraphics graphics, int x, int y, int w, int h,
+                               float ratio, int fillColor) {
+        if (w <= 2 || h <= 0) {
+            return;
+        }
+        float clamped = Math.max(0f, Math.min(1f, ratio));
+        graphics.fill(x, y, x + w, y + h, TRACK_BG);
+        int fillW = Math.round(w * clamped);
+        if (fillW > 0) {
+            graphics.fill(x, y, x + fillW, y + h, fillColor);
+        }
+    }
+
+    /**
+     * 主题化输入框外框：配合 {@code EditBox.setBordered(false)} 替换 MC 原版灰黑边框。
+     */
+    public static void inputBoxFrame(GuiGraphics graphics, Rect rect, boolean focused) {
+        roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
+                ZtTheme.withAlpha(PANEL_BOTTOM, 0xD8));
+        graphics.fill(rect.x() + 1, rect.y() + 1, rect.x() + rect.w() - 1, rect.y() + 2,
+                ZtTheme.withAlpha(0x000000, 0x48));
+        roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
+                focused ? ACCENT : HAIRLINE);
+    }
+
+    /**
+     * 3D 武器检视室四角微准星标：极低透明度细 L 线，勾勒塔科夫改枪检视框质感，绝不遮枪。
+     */
+    public static void viewportReticle(GuiGraphics graphics, int x, int y, int w, int h) {
+        if (w < 64 || h < 48) {
+            return;
+        }
+        int len = 7;
+        int color = ZtTheme.withAlpha(ACCENT, 0x38);
+        // 左上
+        graphics.fill(x, y, x + len, y + 1, color);
+        graphics.fill(x, y, x + 1, y + len, color);
+        // 右上
+        graphics.fill(x + w - len, y, x + w, y + 1, color);
+        graphics.fill(x + w - 1, y, x + w, y + len, color);
+        // 左下
+        graphics.fill(x, y + h - 1, x + len, y + h, color);
+        graphics.fill(x, y + h - len, x + 1, y + h, color);
+        // 右下
+        graphics.fill(x + w - len, y + h - 1, x + w, y + h, color);
+        graphics.fill(x + w - 1, y + h - len, x + w, y + h, color);
+    }
+
+    /**
+     * 任意角度细线（用于《逃离塔科夫》改装界面挂点引导线）：
+     * 通过 {@link PoseStack} 旋转对齐线段方向并直接调用原版 {@link GuiGraphics#fill} 绘制，
+     * 100% 复用 MC 原生 GUI 批处理与着色器状态，彻底免疫背面剔除及 Oculus/Embeddium/ModernUI 批处理冲突。
+     */
+    public static void drawLine(GuiGraphics graphics, float x1, float y1, float x2, float y2,
+                                float thickness, int argb) {
+        if ((argb >>> 24) == 0) {
+            return;
+        }
+        float w = Math.max(1.25f, thickness);
+        int alpha = (argb >>> 24) & 0xFF;
+        int shadow = (alpha * 120 / 255) << 24;
+        drawLineSegment(graphics, x1, y1 + 1.0f, x2, y2 + 1.0f, w + 0.5f, shadow, 0.25f);
+        drawLineSegment(graphics, x1, y1, x2, y2, w, argb, 0.25f);
+    }
+
+    /**
+     * 无缝两段式折线引导线：先统一画两段底影 + 拐点底影，再统一画两段前景主线 + 拐点接头补片，
+     * 彻底消除折线转弯处缺口、错位或第二段暗影切穿第一段主线的问题。
+     */
+    public static void drawLeaderPolyline(GuiGraphics graphics,
+                                          float x0, float y0, float x1, float y1, float x2, float y2,
+                                          float thickness, int argb) {
+        if ((argb >>> 24) == 0) {
+            return;
+        }
+        float w = Math.max(1.25f, thickness);
+        int alpha = (argb >>> 24) & 0xFF;
+        int shadow = (alpha * 120 / 255) << 24;
+        float capPad = w * 0.45f;
+
+        // Pass 1：统一暗色底影
+        drawLineSegment(graphics, x0, y0 + 1.0f, x1, y1 + 1.0f, w + 0.5f, shadow, capPad);
+        drawLineSegment(graphics, x1, y1 + 1.0f, x2, y2 + 1.0f, w + 0.5f, shadow, capPad);
+        drawJointCap(graphics, x1, y1 + 1.0f, w + 0.5f, shadow);
+
+        // Pass 2：统一前景亮线与拐点封口
+        drawLineSegment(graphics, x0, y0, x1, y1, w, argb, capPad);
+        drawLineSegment(graphics, x1, y1, x2, y2, w, argb, capPad);
+        drawJointCap(graphics, x1, y1, w, argb);
+    }
+
+    private static void drawLineSegment(GuiGraphics graphics, float x1, float y1, float x2, float y2,
+                                        float width, int argb, float endExtend) {
+        float dx = x2 - x1;
+        float dy = y2 - y1;
+        float len = (float) Math.hypot(dx, dy);
+        if (len < 0.35f) {
+            return;
+        }
+        float angle = (float) Math.atan2(dy, dx);
+        float totalLen = len + endExtend * 2f;
+        int lenPx = Math.max(1, Math.round(totalLen));
+        float sx = totalLen / lenPx;
+
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(x1, y1, 0f);
+        pose.mulPose(Axis.ZP.rotation(angle));
+        pose.translate(-endExtend, -width * 0.5f, 0f);
+        pose.scale(sx, width, 1f);
+        graphics.fill(0, 0, lenPx, 1, argb);
+        pose.popPose();
+    }
+
+    private static void drawJointCap(GuiGraphics graphics, float cx, float cy, float size, int argb) {
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(cx - size * 0.5f, cy - size * 0.5f, 0f);
+        pose.scale(size, size, 1f);
+        graphics.fill(0, 0, 1, 1, argb);
+        pose.popPose();
+    }
+
+    /**
+     * 塔科夫挂点目标锚点：外圈暗边 + 精炼发丝环 + 中心实心亮点（激活态叠加精密菱形外框）。
+     */
+    public static void drawAnchorDot(GuiGraphics graphics, int cx, int cy, int color, boolean active) {
+        int a = (color >>> 24) & 0xFF;
+        if (a <= 4) {
+            return;
+        }
+        int rim = (a * 0xB8 / 255) << 24;
+        if (active) {
+            int ring = ZtTheme.withAlpha(color, (a * 0x88) / 255);
+            graphics.fill(cx - 4, cy, cx - 3, cy + 1, ring);
+            graphics.fill(cx + 4, cy, cx + 5, cy + 1, ring);
+            graphics.fill(cx, cy - 4, cx + 1, cy - 3, ring);
+            graphics.fill(cx, cy + 4, cx + 1, cy + 5, ring);
+            graphics.fill(cx - 3, cy - 3, cx + 4, cy + 4, ZtTheme.withAlpha(color, (a * 0x36) / 255));
+        } else {
+            graphics.fill(cx - 2, cy - 2, cx + 3, cy + 3, ZtTheme.withAlpha(color, (a * 0x26) / 255));
+        }
+        graphics.fill(cx - 2, cy - 2, cx + 3, cy + 3, rim);
+        graphics.fill(cx - 1, cy - 1, cx + 2, cy + 2, color);
+    }
+
+    // ------------------------------------------------------------------ 塔科夫精密程序化微图标库（像素级锐利）
+
+    /** 顶部「武器改装」左侧 9×9 塔科夫齿轮准星徽记。 */
+    public static void drawIconModdingEmblem(GuiGraphics g, int x, int y, int color) {
+        int dim = ZtTheme.withAlpha(color, 0x90);
+        // 8 个外齿
+        g.fill(x + 4, y, x + 5, y + 2, color);
+        g.fill(x + 4, y + 7, x + 5, y + 9, color);
+        g.fill(x, y + 4, x + 2, y + 5, color);
+        g.fill(x + 7, y + 4, x + 9, y + 5, color);
+        g.fill(x + 1, y + 1, x + 2, y + 2, dim);
+        g.fill(x + 7, y + 1, x + 8, y + 2, dim);
+        g.fill(x + 1, y + 7, x + 2, y + 8, dim);
+        g.fill(x + 7, y + 7, x + 8, y + 8, dim);
+        // 内环与中芯
+        g.fill(x + 2, y + 2, x + 7, y + 3, color);
+        g.fill(x + 2, y + 6, x + 7, y + 7, color);
+        g.fill(x + 2, y + 2, x + 3, y + 7, color);
+        g.fill(x + 6, y + 2, x + 7, y + 7, color);
+        g.fill(x + 4, y + 4, x + 5, y + 5, color);
+    }
+
+    /** 7×7 设置齿轮微图标（替代字体不统一的 Unicode 字符）。 */
+    public static void drawIconGear(GuiGraphics g, int x, int y, int color) {
+        g.fill(x + 3, y, x + 4, y + 1, color);
+        g.fill(x + 3, y + 6, x + 4, y + 7, color);
+        g.fill(x, y + 3, x + 1, y + 4, color);
+        g.fill(x + 6, y + 3, x + 7, y + 4, color);
+        g.fill(x + 1, y + 1, x + 6, y + 2, color);
+        g.fill(x + 1, y + 5, x + 6, y + 6, color);
+        g.fill(x + 1, y + 1, x + 2, y + 6, color);
+        g.fill(x + 5, y + 1, x + 6, y + 6, color);
+        g.fill(x + 3, y + 3, x + 4, y + 4, ZtTheme.withAlpha(color, 0x80));
+    }
+
+    /** 7×6 配装预设蓝图叠层微图标。 */
+    public static void drawIconPresets(GuiGraphics g, int x, int y, int color) {
+        int dim = ZtTheme.withAlpha(color, 0x99);
+        g.fill(x + 1, y, x + 6, y + 1, color);
+        g.fill(x, y + 1, x + 7, y + 2, color);
+        g.fill(x + 1, y + 3, x + 6, y + 4, dim);
+        g.fill(x + 1, y + 5, x + 6, y + 6, dim);
+    }
+
+    /** 5×5 像素级锐利关闭叉号 ×。 */
+    public static void drawIconClose(GuiGraphics g, int x, int y, int color) {
+        for (int i = 0; i < 5; i++) {
+            g.fill(x + i, y + i, x + i + 1, y + i + 1, color);
+            g.fill(x + 4 - i, y + i, x + 5 - i, y + i + 1, color);
+        }
+    }
+
+    /** 4×7 像素级三角箭头（◀ / ▶），用于属性面板侧边拉手。 */
+    public static void drawIconArrow(GuiGraphics g, int x, int y, boolean right, int color) {
+        if (right) {
+            g.fill(x, y, x + 1, y + 7, color);
+            g.fill(x + 1, y + 1, x + 2, y + 6, color);
+            g.fill(x + 2, y + 2, x + 3, y + 5, color);
+            g.fill(x + 3, y + 3, x + 4, y + 4, color);
+        } else {
+            g.fill(x + 3, y, x + 4, y + 7, color);
+            g.fill(x + 2, y + 1, x + 3, y + 6, color);
+            g.fill(x + 1, y + 2, x + 2, y + 5, color);
+            g.fill(x, y + 3, x + 1, y + 4, color);
+        }
+    }
+
+    /** 5×5 搜索放大镜微图标。 */
+    public static void drawIconSearch(GuiGraphics g, int x, int y, int color) {
+        g.fill(x + 1, y, x + 3, y + 1, color);
+        g.fill(x + 1, y + 3, x + 3, y + 4, color);
+        g.fill(x, y + 1, x + 1, y + 3, color);
+        g.fill(x + 3, y + 1, x + 4, y + 3, color);
+        g.fill(x + 3, y + 3, x + 4, y + 4, color);
+        g.fill(x + 4, y + 4, x + 5, y + 5, color);
+    }
+
+    /** 5×5 排序阶梯横杠微图标。 */
+    public static void drawIconSort(GuiGraphics g, int x, int y, int color) {
+        g.fill(x, y, x + 5, y + 1, color);
+        g.fill(x, y + 2, x + 4, y + 3, color);
+        g.fill(x, y + 4, x + 2, y + 5, color);
+    }
+
+    /** 5×5 安装对勾微图标。 */
+    public static void drawIconCheck(GuiGraphics g, int x, int y, int color) {
+        g.fill(x, y + 2, x + 1, y + 3, color);
+        g.fill(x + 1, y + 3, x + 2, y + 4, color);
+        g.fill(x + 2, y + 2, x + 3, y + 3, color);
+        g.fill(x + 3, y + 1, x + 4, y + 2, color);
+        g.fill(x + 4, y, x + 5, y + 1, color);
+    }
+
+    /** 5×5 卸下弹出微图标（⏏）。 */
+    public static void drawIconEject(GuiGraphics g, int x, int y, int color) {
+        g.fill(x + 2, y, x + 3, y + 1, color);
+        g.fill(x + 1, y + 1, x + 4, y + 2, color);
+        g.fill(x, y + 2, x + 5, y + 3, color);
+        g.fill(x, y + 4, x + 5, y + 5, color);
+    }
+
+    /** 5×5 子弹弹头微图标（口径 / 弹容旁点缀）。 */
+    public static void drawIconBullet(GuiGraphics g, int x, int y, int color) {
+        g.fill(x + 2, y, x + 3, y + 1, color);
+        g.fill(x + 1, y + 1, x + 4, y + 4, color);
+        g.fill(x + 1, y + 4, x + 4, y + 5, ZtTheme.withAlpha(color, 0x99));
+    }
+
+    /** 5×5 配件槽位类型剪影微图标（瞄具准星 / 枪口消音 / 枪托 / 握把 / 镭射 / 弹匣）。 */
+    public static void drawIconSlot(GuiGraphics g, int x, int y, AttachmentType type, int color) {
+        switch (type) {
+            case SCOPE -> {
+                // 准星环
+                g.fill(x + 1, y, x + 4, y + 1, color);
+                g.fill(x + 1, y + 4, x + 4, y + 5, color);
+                g.fill(x, y + 1, x + 1, y + 4, color);
+                g.fill(x + 4, y + 1, x + 5, y + 4, color);
+                g.fill(x + 2, y + 2, x + 3, y + 3, color);
+            }
+            case MUZZLE -> {
+                // 消音器筒身 + 导气槽
+                g.fill(x, y + 1, x + 5, y + 4, color);
+                g.fill(x + 1, y + 2, x + 2, y + 3, 0xCC0A0C0A);
+                g.fill(x + 3, y + 2, x + 4, y + 3, 0xCC0A0C0A);
+            }
+            case STOCK -> {
+                // 战术枪托轮廓
+                g.fill(x, y + 1, x + 5, y + 2, color);
+                g.fill(x + 3, y + 1, x + 5, y + 5, color);
+                g.fill(x + 1, y + 2, x + 3, y + 3, color);
+            }
+            case GRIP -> {
+                // 垂直/斜握把
+                g.fill(x, y, x + 5, y + 1, color);
+                g.fill(x + 2, y + 1, x + 4, y + 5, color);
+            }
+            case LASER -> {
+                // 激光盒子 + 细射束
+                g.fill(x, y + 1, x + 3, y + 4, color);
+                g.fill(x + 3, y + 2, x + 5, y + 3, ZtTheme.withAlpha(color, 0xAA));
+            }
+            case EXTENDED_MAG -> {
+                // 弯弹匣轮廓
+                g.fill(x + 1, y, x + 4, y + 3, color);
+                g.fill(x, y + 3, x + 3, y + 5, color);
+            }
+            default -> g.fill(x + 1, y + 1, x + 4, y + 4, color);
+        }
+    }
+
+    /** 5×5 塔科夫规格表属性微图标（按属性名语义自动匹配图三同款战术符号）。 */
+    public static void drawIconStat(GuiGraphics g, int x, int y, String title, int color) {
+        String s = title == null ? "" : title.toLowerCase(Locale.ROOT);
+        if (s.contains("开镜") || s.contains("ads") || s.contains("aim") || s.contains("瞄") || s.contains("散布") || s.contains("精准") || s.contains("accuracy") || s.contains("inaccuracy")) {
+            // 十字准星
+            g.fill(x + 2, y, x + 3, y + 5, color);
+            g.fill(x, y + 2, x + 5, y + 3, color);
+            g.fill(x + 2, y + 2, x + 3, y + 3, 0xCC0A0C0A);
+        } else if (s.contains("后坐") || s.contains("recoil") || s.contains("pitch") || s.contains("yaw")) {
+            // 双向后坐箭头
+            g.fill(x + 2, y, x + 3, y + 5, color);
+            g.fill(x + 1, y + 1, x + 4, y + 2, color);
+            g.fill(x + 1, y + 3, x + 4, y + 4, color);
+        } else if (s.contains("伤害") || s.contains("damage") || s.contains("爆头") || s.contains("head")) {
+            // 菱形冲击星
+            g.fill(x + 2, y, x + 3, y + 5, color);
+            g.fill(x + 1, y + 1, x + 4, y + 4, color);
+            g.fill(x, y + 2, x + 5, y + 3, color);
+        } else if (s.contains("弹速") || s.contains("speed") || s.contains("velocity") || s.contains("射速") || s.contains("rpm")) {
+            // 双右疾速折箭 >>
+            g.fill(x, y + 1, x + 1, y + 2, color);
+            g.fill(x + 1, y + 2, x + 2, y + 3, color);
+            g.fill(x, y + 3, x + 1, y + 4, color);
+            g.fill(x + 3, y + 1, x + 4, y + 2, color);
+            g.fill(x + 4, y + 2, x + 5, y + 3, color);
+            g.fill(x + 3, y + 3, x + 4, y + 4, color);
+        } else if (s.contains("护甲") || s.contains("穿") || s.contains("armor") || s.contains("pierce")) {
+            // 战术盾牌
+            g.fill(x, y, x + 5, y + 3, color);
+            g.fill(x + 1, y + 3, x + 4, y + 4, color);
+            g.fill(x + 2, y + 4, x + 3, y + 5, color);
+        } else if (s.contains("重") || s.contains("weight") || s.contains("移速") || s.contains("move")) {
+            // 砝码梯形
+            g.fill(x + 1, y, x + 4, y + 1, color);
+            g.fill(x + 1, y + 1, x + 4, y + 2, color);
+            g.fill(x, y + 2, x + 5, y + 5, color);
+        } else if (s.contains("射程") || s.contains("range") || s.contains("距离")) {
+            // 测距标尺
+            g.fill(x, y + 2, x + 5, y + 3, color);
+            g.fill(x, y + 1, x + 1, y + 4, color);
+            g.fill(x + 4, y + 1, x + 5, y + 4, color);
+            g.fill(x + 2, y + 1, x + 3, y + 3, color);
+        } else if (s.contains("弹") || s.contains("mag") || s.contains("ammo")) {
+            // 弹匣/弹药
+            drawIconBullet(g, x, y, color);
+        } else {
+            // 通用微刻度柱
+            g.fill(x, y + 3, x + 1, y + 5, color);
+            g.fill(x + 2, y + 1, x + 3, y + 5, color);
+            g.fill(x + 4, y + 2, x + 5, y + 5, color);
+        }
     }
 }

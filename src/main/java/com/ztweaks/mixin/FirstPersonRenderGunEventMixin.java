@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.tacz.guns.client.event.FirstPersonRenderGunEvent;
 import com.tacz.guns.client.model.BedrockGunModel;
 import com.tacz.guns.client.model.bedrock.BedrockPart;
+import com.ztweaks.client.AttachmentAnchors;
 import com.ztweaks.client.OrbitCamera;
 import com.ztweaks.config.ZtConfig;
 import org.spongepowered.asm.mixin.Mixin;
@@ -50,5 +51,6 @@ public class FirstPersonRenderGunEventMixin {
         }
         pivotY += ZtConfig.PIVOT_OFFSET_Y.get().floatValue();
         OrbitCamera.applyTo(poseStack, pivotX, pivotY);
+        AttachmentAnchors.capture(poseStack, model);
     }
 }

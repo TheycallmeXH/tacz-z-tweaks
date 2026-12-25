@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "id": "tarkov",
+  "name_key": "gui.z_tweaks.theme.name.tarkov",
+  "short_name_key": "gui.z_tweaks.theme.short.tarkov",
+  "order": 0,
+  "accent_editable": false,
+  "surface": "gradient",
+  "corner": 0,
+  "palette": {
+    "panel_top": "#131514DE",
+    "panel_bottom": "#080A09E8",
+    "border": "#585C52A6",
+    "accent": "#CCB992FF",
+    "text": "#ECE8DFFF",
+    "text_dim": "#A2A096FF",
+    "text_muted": "#666861FF",
+    "good": "#58C86EFF",
+    "bad": "#DF5A54FF",
+    "blocked": "#A8524EFF",
+    "hover_overlay": "#CCB9921A",
+    "control_bg": "#1C1F1CD4",
+    "menu_bg": "#0F1110F2",
+    "menu_border": "#887A5CC4",
+    "menu_hover": "#CCB99224"
+  },
+  "metrics": {
+    "density": 0.94,
+    "detail_left_ratio": 0.36,
+    "info_font_scale": 0.74,
+    "panel_padding": 5,
+    "slot_gap": 4
+  },
+  "chrome": {
+    "frame": {
+      "panel": { "style": "default" },
+      "popup": { "style": "default" }
+    },
+    "title_bar": { "style": "banner" },
+    "corners": { "style": "brackets" },
+    "pattern": { "style": "grid", "alpha": 0.026 },
+    "selection": { "style": "bar" },
+    "button": { "style": "flat" }
+  },
+  "effects": {
+    "ambient": { "type": "none" },
+    "blur": { "enabled": true, "strength": 0.65 }
+  }
+}

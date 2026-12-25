@@ -4,9 +4,15 @@ import com.mojang.logging.LogUtils;
 import com.tacz.guns.client.gui.GunRefitScreen;
 import com.ztweaks.ZTweaksMod;
 import com.ztweaks.config.ZtConfig;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
+import net.minecraft.world.InteractionHand;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.RegisterClientReloadListenersEvent;
+import net.minecraftforge.client.event.RenderHandEvent;
 import net.minecraftforge.client.event.ScreenEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import org.slf4j.Logger;
@@ -25,6 +31,17 @@ public final class ZtRefitTakeover {
     private ZtRefitTakeover() {
     }
 
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onRenderHand(RenderHandEvent event) {
+        if (event.getHand() != InteractionHand.MAIN_HAND) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.screen instanceof ZtRefitScreen refit) {
+            refit.applyWorldBackdropBlur();
+        }
+    }
+
     @SubscribeEvent
     public static void onScreenOpening(ScreenEvent.Opening event) {
         Screen screen = event.getNewScreen();
@@ -38,6 +55,21 @@ public final class ZtRefitTakeover {
             }
             LOGGER.info("[Z-Tweaks] takeover: {} -> ZtRefitScreen", screen.getClass().getName());
             event.setNewScreen(new ZtRefitScreen());
+        }
+    }
+
+    /**
+     * 资源包重载时才失效主题缓存，避免每次切槽位 / 安装配件触发 {@code init()} 都重扫全部资源包。
+     */
+    @Mod.EventBusSubscriber(modid = ZTweaksMod.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.MOD)
+    public static final class ClientModEvents {
+        private ClientModEvents() {
+        }
+
+        @SubscribeEvent
+        public static void onRegisterReloadListeners(RegisterClientReloadListenersEvent event) {
+            event.registerReloadListener((ResourceManagerReloadListener) resourceManager ->
+                    ThemeRegistry.invalidate());
         }
     }
 }

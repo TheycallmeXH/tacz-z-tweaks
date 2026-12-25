@@ -23,7 +23,11 @@ public final class AmbientEffects {
 
     private int backgroundCount;
     private int foregroundCount;
-    private String key = "";
+    private ThemeEffect.Type lastType;
+    private float lastDensity = -1f;
+    private int lastWidth = -1;
+    private int lastHeight = -1;
+    private Rect lastArea;
     private long lastNanos;
     private ThemeEffect effect = ThemeEffect.NONE;
     private Rect foregroundArea = new Rect(0, 0, 0, 0);
@@ -36,9 +40,17 @@ public final class AmbientEffects {
         this.effect = effect;
         this.foregroundArea = area;
 
-        String nextKey = effect.type() + "|" + width + "x" + height + "|" + area;
-        if (!nextKey.equals(key)) {
-            key = nextKey;
+        boolean changed = effect.type() != lastType
+                || Math.abs(effect.density() - lastDensity) > 0.001f
+                || width != lastWidth
+                || height != lastHeight
+                || !area.equals(lastArea);
+        if (changed) {
+            lastType = effect.type();
+            lastDensity = effect.density();
+            lastWidth = width;
+            lastHeight = height;
+            lastArea = area;
             rebuild(effect, width, height, area);
         }
         if (effect.type() == ThemeEffect.Type.NONE || effect.alpha() <= 0f) {

@@ -2,27 +2,20 @@ package com.ztweaks.client;
 
 import com.ztweaks.client.ZtUi.Rect;
 
-import java.util.List;
-
 /**
- * 一次布局计算的结果（见 ADR-0008 第 3 条）。
- *
- * <p>只依赖「主题 metrics + 窗口尺寸 + 槽位数量」，在 {@code init()}、窗口尺寸变化与主题切换时
- * 由 {@link ZtRefitScreen#rebuildLayout()} 重算一次。绘制、命中、滚轮都从这里取矩形；候选行与
- * 弹层这类随内容变化的矩形由纯函数从这里的锚点派生，不再各写一套。</p>
- *
- * <p>不可变：字段全是 final，数组 {@code detailColumns} 只读约定（不要原地改）。</p>
+ * 一次布局计算的结果（塔科夫图三风格布局：顶部居中标题 + 环绕 3D 枪身浮动挂点槽位 +
+ * 左下紧凑条形属性面板 + 右侧按需展开的配件/增高架/变体抽屉）。
  */
 public record RefitLayout(
         int width, int height,
-        int pad, int slotGap,
+        boolean compact,
+        int pad,
         float infoScale,
         int rowH, int menuRowH, int menuSepH,
         int listHeader, int listFooter,
-        int slotSize, int slotStep,
+        int slotSize,
         Rect presetButton, Rect themeButton, Rect presetName, Rect presetSave,
-        Rect slotBar, List<Rect> slots,
+        Rect statPanel, Rect statToggle,
         Rect list, Rect search, Rect sortButton,
-        Rect detail, Rect install, Rect unload,
-        int detailLeftWidth, int detailColumnWidth, int[] detailColumns) {
+        Rect install, Rect unload) {
 }

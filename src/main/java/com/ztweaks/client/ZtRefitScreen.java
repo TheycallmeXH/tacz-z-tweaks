@@ -1,15 +1,14 @@
 package com.ztweaks.client;
 
+import com.mojang.blaze3d.vertex.PoseStack;
 import com.tacz.guns.api.TimelessAPI;
+import com.tacz.guns.api.client.gameplay.IClientPlayerGunOperator;
 import com.tacz.guns.api.entity.IGunOperator;
 import com.tacz.guns.api.item.IAttachment;
 import com.tacz.guns.api.item.IGun;
 import com.tacz.guns.api.item.attachment.AttachmentType;
 import com.tacz.guns.api.item.builder.AmmoItemBuilder;
 import com.tacz.guns.api.item.builder.AttachmentItemBuilder;
-import com.tacz.guns.config.sync.SyncConfig;
-import com.tacz.guns.resource.pojo.data.gun.ExplosionData;
-import com.tacz.guns.util.AttachmentDataUtils;
 import com.tacz.guns.api.modifier.IAttachmentModifier;
 import com.tacz.guns.client.animation.screen.RefitTransform;
 import com.tacz.guns.client.gui.GunRefitScreen;
@@ -22,40 +21,38 @@ import com.tacz.guns.client.sound.SoundPlayManager;
 import com.tacz.guns.network.NetworkHandler;
 import com.tacz.guns.network.message.ClientMessageRefitGun;
 import com.tacz.guns.network.message.ClientMessageUnloadAttachment;
-import com.tacz.guns.resource.modifier.AttachmentCacheProperty;
-import com.tacz.guns.resource.modifier.AttachmentPropertyManager;
 import com.tacz.guns.resource.CommonAssetsManager;
 import com.tacz.guns.resource.index.CommonAttachmentIndex;
 import com.tacz.guns.resource.index.CommonGunIndex;
+import com.tacz.guns.resource.modifier.AttachmentCacheProperty;
+import com.tacz.guns.resource.modifier.AttachmentPropertyManager;
 import com.tacz.guns.resource.pojo.data.attachment.AttachmentData;
 import com.tacz.guns.resource.pojo.data.gun.Bolt;
 import com.tacz.guns.resource.pojo.data.gun.GunData;
 import com.tacz.guns.sound.SoundManager;
 import com.ztweaks.config.ZtConfig;
 import com.ztweaks.preset.PresetStore;
-import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.language.I18n;
-import net.minecraft.ChatFormatting;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.item.ItemStack;
 import org.lwjgl.glfw.GLFW;
 
 import javax.annotation.Nullable;
-import java.text.DecimalFormat;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -67,58 +64,60 @@ import java.util.regex.Pattern;
 import static com.ztweaks.client.ZtUi.*;
 
 /**
- * 原型（throwaway）：接管后的改装界面。
- *
- * <p>三个待验证的问题各自对应本文件的一块：
- * 布局（三层）、轨道相机（操作 + 诊断读数）、Pros/Cons 文本（复用 TACZ 成品文本）。</p>
- *
- * <p>刻意不调用 {@code super.init()}：原生按钮会叠加到自绘 UI 上（见 ADR-0002）。</p>
- *
- * <p>M2：候选列表的悬停行驱动 {@link VirtualAssembly} 做虚拟装配预览 —— 只换渲染件、
- * 不碰手持物品，原理与护栏见该类注释与 ADR-0004。</p>
+ * 接管后的 TACZ 改装界面 ——《逃离塔科夫》武器改装（Weapon Modding）风格重构版：
+ * <ul>
+ *   <li><b>顶部居中标题</b>：武器改装标识 + 武器全称 / 口径 / 装配计数；</li>
+ *   <li><b>3D 环绕浮动槽位 + 实时引导线</b>：基于 {@link AttachmentAnchors} 实时投影枪械骨骼挂点，
+ *       以 1px 细引导线与目标锚点连向环绕枪身的暗色装备格；</li>
+ *   <li><b>左下紧凑条形属性面板</b>：基于 TACZ 原生 {@link IAttachmentModifier.DiagramsData}
+ *       绘制塔科夫式横条，悬停候选件时将变动属性置顶并直接在进度条上用红/绿段高亮对比，可折叠、可切换开火模式；</li>
+ *   <li><b>右侧按需配件抽屉</b>：支持 TACZ 1.2.0 瞄准镜增高架（Slot Adapters）、配件变体（Variants）与
+ *       原厂虚拟配件（Virtual OEM）及 3D 实时悬停预览；背包已有件高亮置顶，创造模式任选直装，
+ *       完整兼容 TACZ Addon 1.x / 2.x（随意配件、解锁制与精妙背包/外部容器）。</li>
+ * </ul>
  */
 public class ZtRefitScreen extends GunRefitScreen {
 
-    // ---- 布局基准值：主题只能按 ThemeMetrics 的五个参数缩放它们，最终值见 RefitLayout.
-    /** 槽位方块的基准边长（density 缩放）。 */
-    private static final int SLOT = 22;
-    /** 候选行高的基准值（density 缩放）。 */
-    private static final int ROW_H = 19;
-    /** 详情条高度：不随 density 变，否则按钮与 3D 取景的平衡会被打破。 */
-    private static final int DETAIL_H = 68;
-    /**
-     * 槽位条（底栏）的内边距。名字写在方块**下方**、整块塞进这块面板里 ——
-     * 上下边框各自留一点白，方块与文字都不许越界（用户实机反馈：原先名字画在方块上方，
-     * 连面板一起顶进了上面的详情条）。
-     */
-    /** 上下留白要容得下九宫格外框（4px），否则槽位方块会压到边框上 */
-    private static final int SLOT_PAD_TOP = 5;
-    private static final int SLOT_LABEL_H = 11;
-    /** 名字下方多留一点：否则面板下边框会贴到字脚，低分辨率下像被裁掉 */
-    private static final int SLOT_PAD_BOTTOM = 5;
-    /** 候选面板宽度与内部两栏高度：绘制与命中检测共用 {@link #listRect()}，不再各写一份。 */
-    private static final int LIST_W = 190;
+    /** 常量槽位列表（不含 NONE），避免每帧分配 ArrayList。 */
+    private static final List<AttachmentType> SLOT_TYPES = java.util.Arrays.stream(AttachmentType.values())
+            .filter(t -> t != AttachmentType.NONE)
+            .toList();
+
+    /** 顶部弧线槽位顺序（对应枪身从左到右：枪口 → 镭射 → 瞄具 → 枪托）。 */
+    private static final List<AttachmentType> TOP_CALLOUT_ORDER = List.of(
+            AttachmentType.MUZZLE, AttachmentType.LASER, AttachmentType.SCOPE, AttachmentType.STOCK);
+    /** 底部弧线槽位顺序（握把 → 弹匣）。 */
+    private static final List<AttachmentType> BOTTOM_CALLOUT_ORDER = List.of(
+            AttachmentType.GRIP, AttachmentType.EXTENDED_MAG);
+
+    // ---- 语义辅助色（克制高对比军工色阶）
+    private static final int OWNED_HIGHLIGHT = 0xFF52D26E;
+    private static final int OWNED_ROW_TINT = 0x163EB85A;
+    private static final int EXTERNAL_COLOR = 0xFF6EA5D6;
+    private static final int OEM_COLOR = 0xFFA5C2D4;
+    private static final int STAT_BAR_BASE = 0xFF6C96B4;
+    private static final int STAT_BAR_GOOD = 0xFF4ED86A;
+    private static final int STAT_BAR_BAD = 0xFFE65A54;
+
+    // ---- 布局基准常量（精致紧凑比例，把 80%+ 视野留给 3D 武器）
+    private static final int ROW_H = 17;
+    private static final int LIST_W = 178;
     private static final int LIST_HEADER = 15;
-    /** 候选面板底部预留给搜索框 + 排序按钮这一行的高度（原"滚轮=翻页"提示行只有 11px，放不下输入框）。 */
-    private static final int LIST_FOOTER = 17;
     private static final int SEARCH_H = 12;
-    /** 搜索框右侧的排序按钮宽度，以及它与搜索框之间的缝。 */
-    private static final int SORT_W = 58;
-    private static final int SORT_GAP = 4;
-    /**
-     * 排序键的编码：0/1 是名称 / 模组，其余 = {@link StatCatalog#SORTABLE} 的下标 + {@link #SORT_STAT_BASE}。
-     * 用一个 int 装下"字段排序"与"参数排序"两种东西，比较器里就只分两支。
-     */
+    private static final int SORT_W = 54;
+    private static final int SORT_GAP = 3;
+    private static final int ACTION_H = 13;
+    private static final int MINI_CARD_H = 29;
+    private static final int STAT_ROW_H = 10;
+    private static final int STAT_HEADER_H = 15;
+    private static final int STAT_HANDLE_W = 9;
+    private static final long PANEL_ANIM_NS = 190_000_000L;
+
+    // ---- 排序编码
     private static final int SORT_NAME = 0;
     private static final int SORT_MOD = 1;
     private static final int SORT_STAT_BASE = 2;
 
-    /**
-     * 排序键：把"0/1 是名称 / 模组、≥2 是 {@link StatCatalog#SORTABLE} 下标 + 基准"这套编码
-     * 包成一个值类型。编码本身**不**换成手写枚举 —— 参数项是跟着那张表生成的，手写一份就多一处要维护
-     * （基线味道在这里的正确修法是"包起来"，不是"换枚举"）。弹层里的方向行 / 筛选行也用它承载，
-     * 于是弹层只有一个行列表。
-     */
     private record SortKey(int code) {
         static final SortKey NAME = new SortKey(SORT_NAME);
         static final SortKey MOD = new SortKey(SORT_MOD);
@@ -127,12 +126,10 @@ public class ZtRefitScreen extends GunRefitScreen {
             return new SortKey(SORT_STAT_BASE + index);
         }
 
-        /** 承载弹层里"不是排序项"的那些行（分隔条 / 方向 / 筛选）。 */
         static SortKey of(int code) {
             return new SortKey(code);
         }
 
-        /** 是不是"能选中的排序项"。控制行的编码与参数项不重叠，但这里仍看定义而不是看范围。 */
         boolean isOption() {
             return isName() || isMod() || stat() != null;
         }
@@ -145,7 +142,6 @@ public class ZtRefitScreen extends GunRefitScreen {
             return code == SORT_MOD;
         }
 
-        /** 参数项对应的定义；名称 / 模组 / 控制行给 null。 */
         @Nullable
         StatCatalog.StatDef stat() {
             int index = code - SORT_STAT_BASE;
@@ -153,293 +149,16 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
     }
 
-    /** 排序 / 筛选弹出层：宽度、行高，以及分隔条另算的高度。 */
-    private static final int MENU_W = 132;
+    private static final int MENU_W = 134;
     private static final int MENU_ROW_H = 11;
     private static final int MENU_PAD = 4;
     private static final int MENU_SEP_H = 4;
-    /** 弹出层里的两个"非排序项"行，与"这一下点空了"的返回值。 */
     private static final int MENU_DIR = -1;
     private static final int MENU_FILTER = -2;
     private static final int MENU_SEP = -3;
     private static final int MENU_NONE = -4;
-    /** 双击阈值，与 MC 原生 AbstractContainerScreen 一致。 */
     private static final long DOUBLE_CLICK_MS = 250L;
-    /**
-     * 概览态信息卡：三列（名字+描述 / 参数 / 补充），各列独立滚动。
-     *
-     * <p>文字按 0.8 缩放绘制（MC 字体是位图，缩放后略糊，换来一屏多放两行）。
-     * 行距 11 是缩放后的局部单位，实际约 8.8px；按钮顶边在 {@code detailY()+52}，
-     * 所以每列最多 5 行。</p>
-     */
-    private static final int INFO_COLUMNS = 3;
-    private static final int INFO_ROWS = 5;
-    private static final int INFO_LINE_H = 11;
-    // INFO 卡的字号缩放来自主题（ThemeMetrics.infoFontScale，默认 0.8），见 RefitLayout.infoScale()。
-    /** 第一列（名字 + 描述）要宽一些，折行最吃宽度。 */
-    private static final float[] INFO_COLUMN_SHARE = {1.5f, 1.0f, 1.0f};
-    /** 与 TACZ 的 ClientGunTooltip 同款格式器（带 % 后缀 = 自动乘 100，传小数比例进去）。 */
-    private static final DecimalFormat DAMAGE_FORMAT = new DecimalFormat("#.##");
-    private static final DecimalFormat PERCENT_FORMAT = new DecimalFormat("#.##%");
-    private static final DecimalFormat PERCENT_1_FORMAT = new DecimalFormat("#.#%");
 
-    // 本帧待渲染的 tooltip：后画的悬浮层必须在所有面板之后才不会被盖住，
-    // 所以绘制阶段只登记，最后由 render() 末尾统一 flush。
-    private Component pendingTooltip = null;
-    private int tooltipX = 0;
-    private int tooltipY = 0;
-
-    private final List<Candidate> candidates = new ArrayList<>();
-
-    private final List<String> pros = new ArrayList<>();
-    private final List<String> cons = new ArrayList<>();
-    private final List<String> neutral = new ArrayList<>();
-    private final List<String> samples = new ArrayList<>();
-
-    private AttachmentType cachedType = null;
-
-    /**
-     * 上一次重建候选时「随意配件」是否生效。它改变的是整份列表的可用性（白名单与拥有性都不再是
-     * 门槛），所以和 {@code cachedType} 一样要算进缓存键：玩家在界面开着的时候切开关，下一帧就该看到
-     * 列表跟着变，而不是等到换槽位。
-     */
-    private boolean cachedLiberate;
-    private int selected = 0;
-    private int scroll = 0;
-    /** 本帧鼠标悬停的候选行（-1 = 没有）。每帧由 {@link #drawCandidateList} 重算。 */
-    private int hoveredRow = -1;
-    private boolean dragging = false;
-    private int dragButton = -1;
-    private boolean showNativeBars = false;
-    private boolean samplesDirty = true;
-
-    /** 候选面板底部的搜索框（概览态随候选框一起隐藏）。 */
-    @Nullable
-    private EditBox searchBox = null;
-    /** 当前搜索词。切槽位时清空：换槽位就是换一批配件，旧关键词大概率不适用。 */
-    private String searchQuery = "";
-
-    /**
-     * 候选列表排序偏好：{@link #SORT_NAME} / {@link #SORT_MOD} / 某个参数。
-     * 切槽位<b>不</b>清空 —— 排序是玩家的全局习惯，不是某个槽位的属性（与搜索词相反）。
-     */
-    /** 布局快照（ADR-0008 第 3 条）：绘制、命中、滚轮都从这里取，主题/尺寸变化时重算。 */
-    private RefitLayout layout;
-
-    /** 激光调色滑块组：主题改 metrics 后整组重建，位置跟着新布局走。 */
-    private HSVSliderGroup laserSliders;
-
-    /** 氛围动效的粒子池（背景层 + 前景层）。 */
-    private final AmbientEffects ambientEffects = new AmbientEffects();
-    /** 屏幕空间毛玻璃：每 8 帧从主帧缓冲降采样一次。 */
-    private final ScreenBlur screenBlur = new ScreenBlur();
-    private long fpsWindowNanos;
-    private int fpsFrames;
-    private int lowFpsSeconds;
-    private boolean motionDegraded;
-
-    /** 切主题的 180ms 过渡（调色板插值 + 中点换 chrome/metrics + 压暗遮罩）。 */
-    private static final long THEME_TRANSITION_MS = 180L;
-    private ZtTheme transitionFrom;
-    private ZtTheme transitionTo;
-    private int transitionFromAccent;
-    private int transitionToAccent;
-    private long transitionStartNanos;
-    private boolean transitionChromeSwapped;
-
-    private SortKey sortKey = SortKey.NAME;
-    /** 方向：true = 优→劣。名称/模组这两项没有"优劣"可言，就是 A-Z / Z-A。 */
-    private boolean sortBestFirst = true;
-    /** 筛选：只看对该参数有改善的配件。只对参数排序有意义，名称/模组下那一行置灰。 */
-    private boolean onlyImproving = false;
-    /** 排序 / 筛选弹出层是否展开。它是底部那一行唯一的排序入口。 */
-    private boolean sortMenuOpen = false;
-    /** 弹出层内容的滚动偏移（像素）。只有内容高过视口时才有意义，见 {@link #sortMenuRect()}。 */
-    private int sortMenuScroll = 0;
-
-    /** 预设弹层是否展开、滚到哪；当前枪的预设列表只在打开与增删时重读盘。 */
-    private boolean presetMenuOpen = false;
-    private int presetMenuScroll = 0;
-
-    // 主题弹层（见 ADR-0007）。与预设 / 排序弹层同一套骨架；它是"当前状态指示器"，
-    // 点一次**不关**，方便连着比几套。
-    private boolean themeMenuOpen = false;
-    private int themeMenuScroll = 0;
-    /**
-     * 强调色输入中。刻意不挂 {@link EditBox}：只有"#RRGGBB"七个字符，自己收按键更省事，
-     * 也免了与搜索框 / 命名框抢焦点那套排序（见 charTyped 与 keyPressed 最前面的分支）。
-     */
-    private boolean accentEditing = false;
-    private String accentText = "";
-    /** 进入输入前那一份"已落盘"的强调色：边输边预览会就地改配置，Esc 取消时靠它回退。 */
-    private int accentCommitted = 0x55FFFF;
-    private final List<PresetStore.Preset> presets = new ArrayList<>();
-    /** 保存流程：名字输入框是否挂着、当前名字、以及"同名再来一次就覆盖"的第二次确认。 */
-    private boolean namingPreset = false;
-    private String presetName = "";
-    private boolean overwriteArmed = false;
-    @Nullable
-    private EditBox presetNameBox = null;
-    /** 干跑出来的"应用这份预设会发生什么"；非 null 时画确认面板（issue #10 的决定）。 */
-    @Nullable
-    private PresetPlan pendingPlan = null;
-    /** 从剪贴板读出来的预设，等玩家确认再落盘。 */
-    @Nullable
-    private PresetStore.Preset pendingImport = null;
-    /** "TACZ Addon 在但随意配件桥接不上"每次开界面只提示一次（不随服务端刷新重置）。 */
-    private boolean liberateWarned = false;
-    /**
-     * 最近一次"应用或保存"的预设名。导出用它当目标 —— 导出这一行本身就是行，
-     * 拿"鼠标悬停的那份"当目标等于自指（想导出谁就得先把指针从谁身上移开）。
-     */
-    @Nullable
-    private String lastPresetName = null;
-
-    /** 上一次点击候选条目的时间戳 / 下标 / 鼠标键，用于双击判定。 */
-    private long lastRowClickTime = 0L;
-    private int lastRowClickIndex = -1;
-    private int lastRowClickButton = -1;
-
-    /** 槽位条右键双击：第一次右键只选中，第二次才卸下，避免误触直接把配件卸掉。 */
-    private long lastSlotClickTime = 0L;
-    private int lastSlotClickIndex = -1;
-    private int lastSlotClickButton = -1;
-
-    /** 信息卡三列：名字+描述 / 参数（当前值） / 参数（变化项）。 */
-    private final List<Component> infoMain = new ArrayList<>();
-    private final List<Component> infoStats = new ArrayList<>();
-    private final List<Component> infoExtra = new ArrayList<>();
-    /**
-     * 第二列那张表的原始行（{@link ParamRow}）：第三列按同一顺序挑出"值不一样的行"，
-     * 两列因此不会各算一套，也不会顺序对不上（issue #7/#8）。
-     */
-    private List<ParamRow> infoRows = new ArrayList<>();
-    /** 变化列自己的滚动偏移：它可能超过一屏，且与第二列的滚动互不干涉。 */
-    private int deltaScroll = 0;
-    /**
-     * 变化列的缓存键：枪 id + NBT + 候选件 id。三者任一变了才重算 —— 一次重算要跑两次
-     * {@code AttachmentDataUtils} 全量遍历，不能每帧来（issue #9 的细则 3）。
-     */
-    @Nullable
-    private ResourceLocation deltaGunId = null;
-    @Nullable
-    private CompoundTag deltaGunTag = null;
-    @Nullable
-    private ResourceLocation deltaItemId = null;
-    /** 各列独立滚动的偏移量，以及上一帧算出的各列行数（用来夹取偏移）。 */
-    private final int[] infoScroll = new int[INFO_COLUMNS];
-    private int[] infoColumnLines = new int[INFO_COLUMNS];
-    /** 指针当前悬停在哪一列（每帧由 {@link #drawGunInfo} 记下，供滚轮决定滚哪一列）。 */
-    private int infoHoverColumn = -1;
-    /** 配件描述列的滚动偏移，以及"当前是哪个配件"的键（换配件就回到顶部）。 */
-    private int attachScroll = 0;
-    @Nullable
-    private String attachKey = null;
-    /** 缓存键：AttachmentDataUtils 是离线全量重算，不能每帧调，按枪 id + NBT 缓存。 */
-    @Nullable
-    private ResourceLocation gunInfoId = null;
-    @Nullable
-    private CompoundTag gunInfoTag = null;
-
-    private String popup = "";
-    private long popupUntil = 0;
-
-    public ZtRefitScreen() {
-        super();
-    }
-
-    // ---------------------------------------------------------------- 生命周期
-
-    @Override
-    public void init() {
-        // 原型：不调用 super.init()，全部自绘。
-        this.clearWidgets();
-        this.laserSliders = null;
-        // 主题是"活动调色板"（见 ADR-0008）：进界面前重扫主题资源并重算一次，配置屏或按钮改了
-        // 主题、资源包换了主题文件，都能立刻看到效果。放在这里而不是模组初始化 —— 配置项在构造期
-        // 还不允许读，资源管理器也未必就绪。
-        ThemeRegistry.invalidate();
-        ZtUi.refresh();
-        rebuildLayout();
-        // 每次进屏重置动效降级：上一轮的帧率不代表这一轮
-        this.fpsWindowNanos = 0L;
-        this.fpsFrames = 0;
-        this.lowFpsSeconds = 0;
-        this.motionDegraded = false;
-        // 重进/重排时取消未完成的主题过渡，避免下一帧拿旧 from 继续插值
-        this.transitionFrom = null;
-        this.transitionTo = null;
-        this.transitionChromeSwapped = false;
-        this.invalidateCandidates();
-        // 弹出层跟着关：init() 会被切槽位与服务端刷新（装/卸完成后）触发，
-        // 此时底下的列表已经换了一批，留着旧菜单容易点到不存在的内容。
-        this.sortMenuOpen = false;
-        this.sortMenuScroll = 0;
-        this.themeMenuOpen = false;
-        this.themeMenuScroll = 0;
-        this.accentEditing = false;
-        this.hoveredRow = -1;
-        this.lastRowClickTime = 0L;
-        this.lastRowClickIndex = -1;
-        this.lastRowClickButton = -1;
-        Arrays.fill(this.infoScroll, 0);
-        this.attachScroll = 0;
-        this.attachKey = null;
-        VirtualAssembly.clear();
-        addLaserSliders();
-        addSearchBox();
-    }
-
-    /**
-     * 候选面板底部的搜索框。
-     *
-     * <p>{@code init()} 会在切槽位与服务端刷新时重建，所以这里用 {@link #searchQuery}
-     * 把词接回来——只在 {@link #selectSlot} 里清空，避免装完一件就把搜索词丢了。</p>
-     */
-    private void addSearchBox() {
-        // 概览态压根不建这个控件。候选框都隐藏了，搜索自然无从谈起；留着的话它会被
-        // Screen 当成普通 widget 画在 3D 画面上（我们的面板这时候不画），还能点、
-        // 还能聚焦 —— 一旦聚焦，keyPressed 就会把按键让给它，槽位快捷键全失灵。
-        if (RefitTransform.getCurrentTransformType() == AttachmentType.NONE) {
-            this.searchBox = null;
-            return;
-        }
-        Rect rect = searchRect();
-        EditBox box = new EditBox(this.font, rect.x(), rect.y(), rect.w(), rect.h(),
-                Component.translatable("gui.z_tweaks.refit.search.hint"));
-        box.setMaxLength(32);
-        box.setValue(searchQuery);
-        box.setResponder(value -> {
-            searchQuery = value;
-            // 换搜索词等于换一批候选，从头开始；否则保留原来的滚动位置
-            selected = 0;
-            scroll = 0;
-            invalidateCandidates();
-        });
-        this.searchBox = box;
-        addRenderableWidget(box);
-    }
-
-    /** 搜索框矩形：来自布局快照（贴候选面板底部内侧，右边给排序按钮让位）。 */
-    private Rect searchRect() {
-        return layout().search();
-    }
-
-    /** 排序按钮矩形：来自布局快照，与搜索框同一行。 */
-    private Rect sortRect() {
-        return layout().sortButton();
-    }
-
-    /** 候选面板底部这一行（搜索框 / 排序按钮）的顶边。 */
-    private static int footerY(Rect list) {
-        return list.y() + list.h() - SEARCH_H - 2;
-    }
-
-    /**
-     * 弹出层自上而下的行：名称 / 模组 / 十个参数项 / 方向 / 筛选。
-     *
-     * <p>静态建一次 —— 它每帧都要被绘制与命中检测各走一遍，没必要每帧重建。</p>
-     */
     private static final List<SortKey> SORT_MENU_ROWS = buildSortMenuRows();
 
     private static List<SortKey> buildSortMenuRows() {
@@ -456,164 +175,273 @@ public class ZtRefitScreen extends GunRefitScreen {
         return List.copyOf(rows);
     }
 
+    // ---- 浮层 tooltip（帧末统一绘制）
+    private Component pendingTooltip = null;
+    private int tooltipX = 0;
+    private int tooltipY = 0;
+
+    // ---- 当前选中槽位（不再驱动 TACZ RefitTransform 乱切偏心特写镜头，始终保持塔科夫标准全身固定视角）
+    private AttachmentType activeSlot = AttachmentType.NONE;
+    /** 上一次展开的槽位：用于在抽屉 190ms 收起动画期间保持内容渲染不瞬间变空。 */
+    private AttachmentType drawerRenderSlot = AttachmentType.NONE;
+
+    // ---- 面板平滑展开/收起动画（0 = 收起，1 = 展开；cubic ease-out）
+    private float statAnimValue = 1f;
+    private float statAnimFrom = 1f;
+    private float statAnimTarget = 1f;
+    private long statAnimStartNs = 0L;
+
+    private float drawerAnimValue = 0f;
+    private float drawerAnimFrom = 0f;
+    private float drawerAnimTarget = 0f;
+    private long drawerAnimStartNs = 0L;
+
+    // ---- 右下角复位视角快捷按钮命中矩形
+    private Rect resetViewButtonRect = new Rect(0, 0, 0, 0);
+
+    // ---- 候选列表与缓存键
+    private final List<Candidate> candidates = new ArrayList<>();
+    private AttachmentType cachedType = null;
+    private boolean cachedLiberate;
+    private boolean cachedUnlockMode;
+    private boolean cachedOwnedOnly;
+    private long cachedExternalSnapshotId = Long.MIN_VALUE;
     @Nullable
-    private static StatCatalog.StatDef statOf(int key) {
-        int index = key - SORT_STAT_BASE;
-        return index >= 0 && index < StatCatalog.SORTABLE.size() ? StatCatalog.SORTABLE.get(index) : null;
+    private CompoundTag cachedCandidateGunTag = null;
+    private int cachedInventorySig = 0;
+    private int cachedFirstCreative = -1;
+    private int cachedFirstBlocked = -1;
+    private boolean cachedHasNoWhitelist = false;
+    private int selected = 0;
+    private int scroll = 0;
+    private int hoveredRow = -1;
+
+    // ---- TACZ 1.2.0 增高架 & 变体面板状态
+    private List<Tacz120Compat.AdapterOption> adapterOptions = List.of();
+    private List<Tacz120Compat.VariantOption> variantOptions = List.of();
+    private final List<PillHit> adapterHits = new ArrayList<>();
+    private final List<PillHit> variantHits = new ArrayList<>();
+    @Nullable
+    private Tacz120Compat.AdapterOption hoveredAdapter = null;
+    @Nullable
+    private Tacz120Compat.VariantOption hoveredVariant = null;
+    private int subPanelHeight = 0;
+
+    // ---- 浮动塔科夫槽位卡片几何（每帧随 3D 骨骼平滑动态排版，绘制与命中共用）
+    private final List<CalloutNode> calloutNodes = new ArrayList<>();
+    private final EnumMap<AttachmentType, float[]> smoothedBoxPos = new EnumMap<>(AttachmentType.class);
+    private long lastCalloutFrameNs = 0L;
+    /** 各槽位当前增高架短名缓存（随 buildGunInfo 更新，避免每帧查 SlotAdapterHelper）。 */
+    private final EnumMap<AttachmentType, String> activeAdapterNames = new EnumMap<>(AttachmentType.class);
+
+    // ---- 左下塔科夫条形属性面板状态
+    private boolean statsCollapsed = false;
+    private int statScroll = 0;
+    private Rect fireModeButtonRect = new Rect(0, 0, 0, 0);
+    private final List<StatBarRow> statBars = new ArrayList<>();
+    private final List<String> pros = new ArrayList<>();
+    private final List<String> cons = new ArrayList<>();
+    private final List<String> neutral = new ArrayList<>();
+    private final List<String> samples = new ArrayList<>();
+
+    // ---- 枪械信息与预览对比缓存
+    @Nullable
+    private ResourceLocation gunInfoId = null;
+    @Nullable
+    private CompoundTag gunInfoTag = null;
+    @Nullable
+    private AttachmentCacheProperty cachedGunBaseCache = null;
+    private String headerGunName = "";
+    private String headerCaliber = "";
+    private String headerGunType = "";
+    private int headerInstalledCount = 0;
+    private int headerAllowedCount = 0;
+    private int headerAmmoCapacity = 0;
+    private String headerFireMode = "";
+
+    @Nullable
+    private ResourceLocation deltaGunId = null;
+    @Nullable
+    private CompoundTag deltaGunTag = null;
+    @Nullable
+    private ResourceLocation deltaItemId = null;
+    private boolean previewingCandidate = false;
+
+    // ---- 悬停配件小卡折行缓存
+    private final List<FormattedCharSequence> cachedMiniDesc = new ArrayList<>();
+    @Nullable
+    private String miniCardKey = null;
+    private int cachedMiniWidth = -1;
+
+    // ---- 相机 / 调试 / 主题 / 动效 / 模糊
+    private boolean dragging = false;
+    private int dragButton = -1;
+    private boolean showNativeBars = false;
+    private boolean samplesDirty = true;
+
+    @Nullable
+    private EditBox searchBox = null;
+    private String searchQuery = "";
+    private RefitLayout layout;
+    private HSVSliderGroup laserSliders;
+
+    private final AmbientEffects ambientEffects = new AmbientEffects();
+    private final ScreenBlur screenBlur = new ScreenBlur();
+    private long fpsWindowNanos;
+    private int fpsFrames;
+    private int lowFpsSeconds;
+    private boolean motionDegraded;
+
+    private static final long THEME_TRANSITION_MS = 180L;
+    private ZtTheme transitionFrom;
+    private ZtTheme transitionTo;
+    private int transitionFromAccent;
+    private int transitionToAccent;
+    private long transitionStartNanos;
+    private boolean transitionChromeSwapped;
+
+    // ---- 排序 / 预设 / 主题弹层状态
+    private SortKey sortKey = SortKey.NAME;
+    private boolean sortBestFirst = true;
+    private boolean onlyImproving = false;
+    private boolean sortMenuOpen = false;
+    private int sortMenuScroll = 0;
+
+    private boolean presetMenuOpen = false;
+    private int presetMenuScroll = 0;
+    private int hoveredPresetIndex = -1;
+    @Nullable
+    private String deleteArmedPreset = null;
+    private long deleteArmedUntil = 0L;
+    private final List<PresetView> presetViews = new ArrayList<>();
+    private final List<PresetStore.Preset> presets = new ArrayList<>();
+    private String presetName = "";
+    @Nullable
+    private EditBox presetNameBox = null;
+    @Nullable
+    private PresetPlan pendingPlan = null;
+    @Nullable
+    private PresetStore.Preset pendingImport = null;
+    private boolean liberateWarned = false;
+    @Nullable
+    private String lastPresetName = null;
+
+    // ---- 双击判定
+    private long lastRowClickTime = 0L;
+    private int lastRowClickIndex = -1;
+    private int lastRowClickButton = -1;
+    private long lastSlotClickTime = 0L;
+    @Nullable
+    private AttachmentType lastSlotClickType = null;
+    private int lastSlotClickButton = -1;
+    private long lastPresetClickTime = 0L;
+    private int lastPresetClickIndex = -1;
+
+    // ---- 反馈弹条
+    private String popup = "";
+    private long popupUntil = 0;
+
+    public ZtRefitScreen() {
+        super();
+        OrbitCamera.reset();
     }
 
-    /**
-     * 改排序键。
-     *
-     * <p>改完必须把 {@code cachedType} 置空触发下一帧重建 —— 候选列表按槽位类型缓存，
-     * 不置空的话排序不会立即生效。</p>
-     */
-    private void selectSortKey(SortKey key) {
-        sortKey = key;
-        invalidateCandidates();
-    }
+    // ---------------------------------------------------------------- 生命周期
 
-    private void toggleSortDirection() {
-        sortBestFirst = !sortBestFirst;
-        invalidateCandidates();
-    }
-
-    private void toggleImprovingFilter() {
-        onlyImproving = !onlyImproving;
-        invalidateCandidates();
-    }
-
-    /** 排序按钮上的文字：名称/模组沿用 A-Z / Z-A，参数项写成"后坐力 优→劣"。 */
-    private String sortLabel() {
-        if (sortKey.isName() || sortKey.isMod()) {
-            String field = sortKey.isName() ? "name" : "mod";
-            return I18n.get("gui.z_tweaks.refit.sort." + field + (sortBestFirst ? ".asc" : ".desc"));
+    @Override
+    public void init() {
+        this.clearWidgets();
+        this.laserSliders = null;
+        ZtUi.refresh();
+        rebuildLayout();
+        this.fpsWindowNanos = 0L;
+        this.fpsFrames = 0;
+        this.lowFpsSeconds = 0;
+        this.motionDegraded = false;
+        this.transitionFrom = null;
+        this.transitionTo = null;
+        this.transitionChromeSwapped = false;
+        this.invalidateCandidates();
+        this.gunInfoId = null;
+        this.deltaGunId = null;
+        this.sortMenuOpen = false;
+        this.sortMenuScroll = 0;
+        this.hoveredRow = -1;
+        this.hoveredAdapter = null;
+        this.hoveredVariant = null;
+        this.lastRowClickTime = 0L;
+        this.lastRowClickIndex = -1;
+        this.lastRowClickButton = -1;
+        this.miniCardKey = null;
+        this.cachedMiniWidth = -1;
+        this.smoothedBoxPos.clear();
+        this.lastCalloutFrameNs = 0L;
+        this.hoveredPresetIndex = -1;
+        this.deleteArmedPreset = null;
+        // 与 TACZ 原生特写镜头状态保持同步：概览态自由观察，选中槽位即保持该槽位特写视角
+        activeSlot = RefitTransform.getCurrentTransformType();
+        OrbitCamera.setCloseupLocked(activeSlot != AttachmentType.NONE);
+        // 重建（如安装/卸下后服务端刷新）时保持当前展开/收起终态，不闪烁重播动画
+        statAnimValue = statsCollapsed ? 0f : 1f;
+        statAnimFrom = statAnimValue;
+        statAnimTarget = statAnimValue;
+        drawerAnimValue = activeSlot != AttachmentType.NONE ? 1f : 0f;
+        drawerAnimFrom = drawerAnimValue;
+        drawerAnimTarget = drawerAnimValue;
+        drawerRenderSlot = activeSlot;
+        OrbitCamera.setDrawerShiftX(0f);
+        VirtualAssembly.clear();
+        refreshSlotSubOptions();
+        addLaserSliders();
+        addSearchBox();
+        if (presetMenuOpen) {
+            reloadPresets();
+            mountPresetNameBox();
         }
-        StatCatalog.StatDef stat = sortKey.stat();
-        String name = stat == null ? "" : I18n.get(stat.langKey());
-        return I18n.get("gui.z_tweaks.refit.sort.stat", name,
-                I18n.get("gui.z_tweaks.refit.sort." + (sortBestFirst ? "best" : "worst")));
     }
 
-    /** 弹出层一行的文字。方向行与筛选行把当前状态写在冒号后面，不另占控件。 */
-    private String sortMenuLabel(SortKey key) {
-        if (key.isName()) {
-            return I18n.get("gui.z_tweaks.refit.sort.key.name");
-        }
-        if (key.isMod()) {
-            return I18n.get("gui.z_tweaks.refit.sort.key.mod");
-        }
-        if (key.code() == MENU_DIR) {
-            return I18n.get("gui.z_tweaks.refit.sort.dir",
-                    I18n.get("gui.z_tweaks.refit.sort." + (sortBestFirst ? "best" : "worst")));
-        }
-        if (key.code() == MENU_FILTER) {
-            return I18n.get("gui.z_tweaks.refit.sort.filter",
-                    I18n.get("gui.z_tweaks.refit.sort.filter." + (onlyImproving ? "on" : "off")));
-        }
-        StatCatalog.StatDef stat = key.stat();
-        return stat == null ? "" : I18n.get(stat.langKey());
-    }
-
-    /** 该行是不是"当前选中的排序键"。方向行 / 筛选行不是选项，永远不高亮。 */
-    private boolean isSortKeyActive(SortKey key) {
-        return key.isOption() && key.equals(sortKey);
-    }
-
-    /**
-     * 筛选只在参数排序下有意义：名称 / 模组没有"改善"可言。
-     * 这一行此时置灰并忽略点击 —— 与其藏起来让弹出层高度跳变，不如留着位置。
-     */
-    private boolean filterAvailable() {
-        return sortKey.stat() != null;
-    }
-
-    /** 弹出层内容的总高度（十四行 + 两个分隔条 + 上下内边距），不受视口限制。 */
-    private int sortMenuContentHeight() {
-        RefitLayout snapshot = layout();
-        int height = MENU_PAD * 2;
-        for (SortKey key : SORT_MENU_ROWS) {
-            height += key.code() == MENU_SEP ? snapshot.menuSepH() : snapshot.menuRowH();
-        }
-        return height;
-    }
-
-    /**
-     * 弹出层矩形：右对齐贴在排序按钮上方、向上展开，并**夹进候选面板与窗口之内**。
-     *
-     * <p>两个约束都不是可选的：面板高度是 {@code GUI 高 − 134}，而弹层内容有
-     * {@code 170px}，所以在 GUI 高度不足 320（例如 1080p 下 GUI scale 4 = 480×270）时，
-     * 按内容高度直接向上展开会把顶部十几像素顶到屏幕外，最上面两行（名称 / 模组）直接看不见。
-     * 这里改成"最多长到可用高度"，剩下的靠 {@link #sortMenuScroll} 滚——见 {@link #drawSortMenu}。</p>
-     *
-     * <p>往候选面板内侧长，是因为底部那一行已经塞满（搜索框 120 + 间隙 4 + 排序按钮 58 = 182，
-     * 而面板内宽只有 182），既没地方放第二个按钮，也不该为它加宽面板。</p>
-     */
-    private Rect sortMenuRect() {
-        Rect list = listRect();
-        RefitLayout snapshot = layout();
-        int top = Math.max(2, list.y() + snapshot.listHeader());
-        int bottom = footerY(list) - 2;
-        int height = Math.max(snapshot.menuRowH() * 2 + MENU_PAD * 2,
-                Math.min(sortMenuContentHeight(), bottom - top));
-        Rect sort = sortRect();
-        int x = Math.min(sort.x() + sort.w() - MENU_W, this.width - MENU_W - 2);
-        return new Rect(Math.max(2, x), Math.max(2, bottom - height), MENU_W, height);
-    }
-
-    /** 内容高过视口时最多能滚多少像素。 */
-    private int sortMenuMaxScroll() {
-        return Math.max(0, sortMenuContentHeight() - sortMenuRect().h());
-    }
-
-    /** 弹出层里鼠标落在哪一行（已算上滚动偏移）；落在内边距或分隔条上返回"空"这一行。 */
-    private SortKey sortMenuKeyAt(double mouseX, double mouseY) {
-        Rect menu = sortMenuRect();
-        if (!menu.contains(mouseX, mouseY)) {
-            return SortKey.of(MENU_NONE);
-        }
-        int contentY = (int) (mouseY - menu.y()) + sortMenuScroll;
-        int y = MENU_PAD;
-        for (SortKey key : SORT_MENU_ROWS) {
-            int height = key.code() == MENU_SEP ? layout().menuSepH() : layout().menuRowH();
-            if (contentY >= y && contentY < y + height) {
-                return key.code() == MENU_SEP ? SortKey.of(MENU_NONE) : key;
-            }
-            y += height;
-        }
-        return SortKey.of(MENU_NONE);
-    }
-
-    /** 点在弹出层的某一行上：排序项 = 选它，方向行 / 筛选行 = 翻转。 */
-    private void clickSortMenu(SortKey key) {
-        if (key.code() == MENU_DIR) {
-            toggleSortDirection();
-        } else if (key.code() == MENU_FILTER) {
-            if (filterAvailable()) {
-                toggleImprovingFilter();
-            }
-        } else {
-            selectSortKey(key);
-        }
-    }
-
-    /**
-     * 关屏时先撤掉虚拟装配：预览状态不能越过界面生命周期活到世界里去
-     * （渲染入口那边的护栏已经能兜住，这里是第二道）。
-     * {@code super.onClose()} 负责上传镭射色，必须调用。
-     */
     @Override
     public void onClose() {
         VirtualAssembly.clear();
+        AttachmentAnchors.clear();
+        OrbitCamera.setDrawerShiftX(0f);
+        OrbitCamera.setCloseupLocked(false);
         super.onClose();
     }
 
-    /**
-     * 接回原生在**概览态**（整枪镭射色）与**镭射槽**提供的颜色调色。
-     * 直接复用 TACZ 的 {@link HSVSliderGroup}：它写的是客户端本地 NBT（脏写做实时预览），
-     * 真正的上传由 {@code GunRefitScreen.onClose()} 里的 ClientMessageLaserColor 负责，
-     * 这一段我们继承了，所以不需要自己发包。
-     */
+    @Override
+    public void removed() {
+        screenBlur.close();
+        AttachmentAnchors.clear();
+        OrbitCamera.setDrawerShiftX(0f);
+        OrbitCamera.setCloseupLocked(false);
+        super.removed();
+    }
+
+    private void addSearchBox() {
+        if (activeSlot == AttachmentType.NONE) {
+            this.searchBox = null;
+            return;
+        }
+        Rect rect = animatedSearchRect();
+        EditBox box = new EditBox(this.font, rect.x() + 12, rect.y() + 2,
+                Math.max(8, rect.w() - 15), Math.max(8, rect.h() - 3),
+                Component.translatable("gui.z_tweaks.refit.search.hint"));
+        box.setBordered(false);
+        box.setTextColor(TEXT);
+        box.setTextColorUneditable(TEXT_MUTED);
+        box.setMaxLength(32);
+        box.setValue(searchQuery);
+        box.setResponder(value -> {
+            searchQuery = value;
+            selected = 0;
+            scroll = 0;
+            invalidateCandidates();
+        });
+        this.searchBox = box;
+        addWidget(box);
+    }
+
     private void addLaserSliders() {
         LocalPlayer player = getMinecraft().player;
         if (player == null) {
@@ -621,7 +449,7 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
         Inventory inventory = player.getInventory();
         ItemStack gun = player.getMainHandItem();
-        AttachmentType current = RefitTransform.getCurrentTransformType();
+        AttachmentType current = activeSlot;
         if (current == AttachmentType.NONE) {
             TimelessAPI.getGunDisplay(gun)
                     .map(GunDisplayInstance::getLaserConfig)
@@ -646,13 +474,98 @@ public class ZtRefitScreen extends GunRefitScreen {
     }
 
     private void addLaserSliders(Inventory inventory, AttachmentType type) {
-        this.laserSliders = new HSVSliderGroup(layout().pad(), detailY() - 42, 120, 14,
+        Rect stat = layout().statPanel();
+        int sliderY = Math.max(26, stat.y() - 38);
+        this.laserSliders = new HSVSliderGroup(layout().pad(), sliderY, 124, 14,
                 inventory, inventory.selected, type);
         addRenderableWidget(this.laserSliders.getHueSlider());
         addRenderableWidget(this.laserSliders.getSaturationSlider());
     }
 
-    // ---------------------------------------------------------------- 数据
+    // ---------------------------------------------------------------- 布局快照
+
+    private void rebuildLayout() {
+        ThemeMetrics metrics = ZtUi.metrics();
+        boolean compact = this.width < 560 || this.height < 320;
+        int pad = compact ? Math.min(metrics.panelPadding(), 4) : metrics.panelPadding();
+        int rowBase = compact ? 16 : ROW_H;
+        int rowH = Math.max(13, Math.round(rowBase * metrics.density()));
+        int menuRowH = Math.max(9, Math.round(MENU_ROW_H * metrics.density()));
+        int menuSepH = Math.max(2, Math.round(MENU_SEP_H * metrics.density()));
+        int slotSize = compact ? 19 : 22;
+
+        Rect preset = new Rect(pad, 4, compact ? 42 : 48, 12);
+        Rect settings = new Rect(preset.x() + preset.w() + 3, preset.y(), 14, preset.h());
+        Rect presetName = new Rect(preset.x(), preset.y() + preset.h() + 2, 108, 12);
+        Rect presetSave = new Rect(presetName.x() + presetName.w() + 4, presetName.y(), 40, 12);
+
+        // 左下角塔科夫式精致条形属性面板（收起时保持完全相同的上下位置与高度，只向左平滑缩入边缘）
+        int statW = compact ? 168 : Math.min(204, Math.max(182, Math.round(this.width * 0.24f)));
+        int maxStatH = Math.max(76, Math.min(compact ? 118 : 152, this.height - 96));
+        int statY = this.height - maxStatH - pad;
+        Rect statPanel = new Rect(pad, statY, statW, maxStatH);
+        Rect statToggle = new Rect(statPanel.x() + statPanel.w(), statPanel.y(), STAT_HANDLE_W, maxStatH);
+
+        // 右侧按需展开的配件抽屉（修长克制比例）
+        int listW = compact ? Math.max(146, Math.round(this.width * 0.33f)) : LIST_W;
+        int listX = this.width - listW - pad;
+        int listTop = 22;
+        int listH = Math.max(106, this.height - listTop - pad);
+        Rect list = new Rect(listX, listTop, listW, listH);
+
+        int actionY = list.y() + list.h() - ACTION_H - 4;
+        int btnW = (list.w() - 11) / 2;
+        Rect install = new Rect(list.x() + 4, actionY, btnW, ACTION_H);
+        Rect unload = new Rect(install.x() + btnW + 3, actionY, list.w() - 11 - btnW, ACTION_H);
+
+        int searchY = actionY - SEARCH_H - 3;
+        int sortW = compact ? 46 : SORT_W;
+        Rect search = new Rect(list.x() + 4, searchY, list.w() - 8 - sortW - SORT_GAP, SEARCH_H);
+        Rect sort = new Rect(search.x() + search.w() + SORT_GAP, searchY, sortW, SEARCH_H);
+
+        int listFooter = (list.y() + list.h()) - (searchY - MINI_CARD_H - 4);
+
+        this.layout = new RefitLayout(this.width, this.height, compact, pad,
+                metrics.infoFontScale(), rowH, menuRowH, menuSepH,
+                LIST_HEADER, listFooter, slotSize,
+                preset, settings, presetName, presetSave,
+                statPanel, statToggle,
+                list, search, sort, install, unload);
+    }
+
+    private RefitLayout layout() {
+        if (layout == null) {
+            rebuildLayout();
+        }
+        return layout;
+    }
+
+    private void relayoutWidgets() {
+        if (this.searchBox != null) {
+            Rect search = animatedSearchRect();
+            this.searchBox.setX(search.x() + 12);
+            this.searchBox.setY(search.y() + 2);
+            this.searchBox.setWidth(Math.max(8, search.w() - 15));
+            this.searchBox.setTextColor(TEXT);
+            this.searchBox.setTextColorUneditable(TEXT_MUTED);
+        }
+        if (this.presetNameBox != null) {
+            Rect nameRect = presetManagerInputRect();
+            this.presetNameBox.setX(nameRect.x() + 4);
+            this.presetNameBox.setY(nameRect.y() + 2);
+            this.presetNameBox.setWidth(Math.max(8, nameRect.w() - 8));
+            this.presetNameBox.setTextColor(TEXT);
+            this.presetNameBox.setTextColorUneditable(TEXT_MUTED);
+        }
+        if (this.laserSliders != null) {
+            removeWidget(this.laserSliders.getHueSlider());
+            removeWidget(this.laserSliders.getSaturationSlider());
+            this.laserSliders = null;
+            addLaserSliders();
+        }
+    }
+
+    // ---------------------------------------------------------------- 数据与 TACZ 1.2.0 适配
 
     private ItemStack gunStack() {
         LocalPlayer player = getMinecraft().player;
@@ -660,28 +573,77 @@ public class ZtRefitScreen extends GunRefitScreen {
     }
 
     private List<AttachmentType> slotTypes() {
-        List<AttachmentType> list = new ArrayList<>();
-        for (AttachmentType type : AttachmentType.values()) {
-            if (type != AttachmentType.NONE) {
-                list.add(type);
-            }
-        }
-        return list;
+        return SLOT_TYPES;
     }
 
-    /**
-     * 候选配件：分两组装进同一个列表，靠 {@link Candidate#allow()} 与排序器分组（见 ADR 与
-     * issue #6 的解决评论）。
-     *
-     * <p>第一组是**能装**的（{@code iGun.allowAttachment} 通过）：生存模式只列背包里有的 ——
-     * 装配件要把背包槽位发给服务端，没带在身上的点了也装不上；创造模式列全部，没带在身上的
-     * 在列表里把图标标灰（能预览、装不上）。TACZ 原生两种模式都只扫背包，创造分支是我们加的。</p>
-     *
-     * <p>第二组是**不可安装**、但玩家确实拥有的：置底、灰显、带角标。只在"玩家握着它"时出现
-     * —— 创造模式下列出全部不可安装的配件是纯噪音（数量还是"能装"那批的好几倍），而且没有
-     * "我手里这件为什么装不上"这个困惑需要解释。这一组不参与"只看改善的"筛选：它们不是候选，
-     * 是解释。</p>
-     */
+    /** 刷新当前槽位的 TACZ 1.2.0 增高架（Slot Adapters）与变体（Variants）列表。 */
+    private void refreshSlotSubOptions() {
+        AttachmentType type = activeSlot;
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        if (type == AttachmentType.NONE || iGun == null || !Tacz120Compat.isAvailable()) {
+            adapterOptions = List.of();
+            variantOptions = List.of();
+            adapterHits.clear();
+            variantHits.clear();
+            subPanelHeight = 0;
+            return;
+        }
+        adapterOptions = Tacz120Compat.listSlotAdapters(gun, type);
+        ItemStack installed = iGun.getAttachment(gun, type);
+        variantOptions = installed.isEmpty() ? List.of() : Tacz120Compat.listVariants(installed);
+        layoutSubOptions();
+    }
+
+    /** 计算增高架与变体胶囊在抽屉内的换行矩形，与绘制/命中共用。 */
+    private void layoutSubOptions() {
+        adapterHits.clear();
+        variantHits.clear();
+        if (adapterOptions.isEmpty() && variantOptions.isEmpty()) {
+            subPanelHeight = 0;
+            return;
+        }
+        Rect list = listRect();
+        int left = list.x() + 5;
+        int right = list.x() + list.w() - 5;
+        int y = list.y() + layout().listHeader() + 2;
+        int startY = y;
+
+        if (!adapterOptions.isEmpty()) {
+            String title = I18n.get("gui.z_tweaks.refit.adapter.title");
+            int cx = left + this.font.width(title) + 6;
+            for (int i = 0; i < adapterOptions.size(); i++) {
+                Tacz120Compat.AdapterOption opt = adapterOptions.get(i);
+                String label = truncate(opt.name(), right - left - 12);
+                int w = Math.min(right - left, this.font.width(label) + 8);
+                if (cx + w > right && cx > left) {
+                    cx = left;
+                    y += 12;
+                }
+                adapterHits.add(new PillHit(i, new Rect(cx, y, w, 10), label));
+                cx += w + 3;
+            }
+            y += 13;
+        }
+        if (!variantOptions.isEmpty()) {
+            String title = I18n.get("gui.z_tweaks.refit.variant.title");
+            int cx = left + this.font.width(title) + 6;
+            for (int i = 0; i < variantOptions.size(); i++) {
+                Tacz120Compat.VariantOption opt = variantOptions.get(i);
+                String label = truncate(opt.name(), right - left - 12);
+                int w = Math.min(right - left, this.font.width(label) + 8);
+                if (cx + w > right && cx > left) {
+                    cx = left;
+                    y += 12;
+                }
+                variantHits.add(new PillHit(i, new Rect(cx, y, w, 10), label));
+                cx += w + 3;
+            }
+            y += 13;
+        }
+        subPanelHeight = (y - startY) + 3;
+    }
+
     private void rebuildCandidates() {
         LocalPlayer player = getMinecraft().player;
         if (player == null) {
@@ -691,23 +653,41 @@ public class ZtRefitScreen extends GunRefitScreen {
                 ? attachmentIdOf(candidates.get(selected).stack()) : null;
         ItemStack gun = gunStack();
         IGun iGun = IGun.getIGunOrNull(gun);
-        AttachmentType type = RefitTransform.getCurrentTransformType();
+        AttachmentType type = activeSlot;
         if (iGun == null || type == AttachmentType.NONE) {
-            candidates.clear();
-            cachedType = type;
+            if (drawerAnimValue <= 0.01f) {
+                candidates.clear();
+                cachedType = type;
+            }
             cachedLiberate = false;
+            cachedUnlockMode = false;
+            cachedExternalSnapshotId = Long.MIN_VALUE;
+            cachedFirstCreative = -1;
+            cachedFirstBlocked = -1;
+            cachedHasNoWhitelist = false;
             return;
         }
         boolean liberate = LiberateBridge.isActive(player);
-        if (type == cachedType && liberate == cachedLiberate) {
+        boolean unlockMode = liberate && LiberateBridge.isUnlockMode();
+        boolean ownedOnly = ZtConfig.SURVIVAL_OWNED_ONLY.get();
+        long externalSnapId = liberate ? -1L : LiberateBridge.externalSnapshotId(this);
+        CompoundTag gunTag = gun.getTag();
+        int invSig = inventoryAttachmentSignature(player.getInventory());
+        if (type == cachedType && liberate == cachedLiberate && ownedOnly == cachedOwnedOnly
+                && unlockMode == cachedUnlockMode && externalSnapId == cachedExternalSnapshotId
+                && invSig == cachedInventorySig && Objects.equals(gunTag, cachedCandidateGunTag)) {
             return;
         }
         cachedType = type;
         cachedLiberate = liberate;
-        // 枪压根没声明白名单时，整批配件都是这一档（角标「这里装不了配件」）。
+        cachedUnlockMode = unlockMode;
+        cachedOwnedOnly = ownedOnly;
+        cachedExternalSnapshotId = externalSnapId;
+        cachedInventorySig = invSig;
+        cachedCandidateGunTag = gunTag == null ? null : gunTag.copy();
+        refreshSlotSubOptions();
+
         boolean noWhitelist = whitelistEmpty(iGun.getGunId(gun));
-        // 参数排序 / 筛选才需要逐候选跑一次属性求值。名称/模组排序下这一整段都不执行，
-        // 一分钱不花。
         StatCatalog.StatDef stat = sortKey.stat();
         GunData gunData = null;
         AttachmentCacheProperty base = null;
@@ -716,60 +696,118 @@ public class ZtRefitScreen extends GunRefitScreen {
                     .map(CommonGunIndex::getGunData).orElse(null);
             base = baseCache(gun, gunData);
             if (base == null) {
-                // 枪械数据缺失或畸形：这一轮退化成"没有参数排序"，界面照常。
                 stat = null;
             }
         }
-        List<Map.Entry<ResourceLocation, CommonAttachmentIndex>> all =
-                new ArrayList<>(TimelessAPI.getAllCommonAttachmentIndex());
+
+        // 一次性建背包索引（O(41)）
         Inventory inventory = player.getInventory();
+        Map<ResourceLocation, Integer> invSlots = new HashMap<>();
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack item = inventory.getItem(i);
+            IAttachment att = IAttachment.getIAttachmentOrNull(item);
+            if (att != null) {
+                ResourceLocation attId = att.getAttachmentId(item);
+                if (attId != null) {
+                    invSlots.putIfAbsent(attId, i);
+                }
+            }
+        }
+        // TACZ Addon 2.x 外部容器 / 精妙背包来源
+        Map<ResourceLocation, LiberateBridge.ExternalCandidate> externalById = new HashMap<>();
+        if (!liberate && LiberateBridge.externalReady()) {
+            for (LiberateBridge.ExternalCandidate ext : LiberateBridge.externalCandidates(this)) {
+                if (ext.type() == type) {
+                    externalById.putIfAbsent(ext.id(), ext);
+                }
+            }
+        }
+        ItemStack equippedStack = iGun.getAttachment(gun, type);
+        ResourceLocation equippedId = equippedStack.isEmpty() ? null : attachmentIdOf(equippedStack);
+        String lowerQuery = searchQuery.isBlank() ? "" : searchQuery.toLowerCase(Locale.ROOT);
+        boolean creative = player.isCreative();
+
         List<Candidate> found = new ArrayList<>();
-        for (Map.Entry<ResourceLocation, CommonAttachmentIndex> entry : all) {
-            if (entry.getValue().getType() != type) {
+        for (Map.Entry<ResourceLocation, CommonAttachmentIndex> entry : TimelessAPI.getAllCommonAttachmentIndex()) {
+            CommonAttachmentIndex commonIndex = entry.getValue();
+            if (commonIndex == null || commonIndex.getType() != type) {
                 continue;
             }
-            ItemStack stack = AttachmentItemBuilder.create().setId(entry.getKey()).build();
+            if (commonIndex.getPojo() != null && commonIndex.getPojo().isHidden()) {
+                continue;
+            }
+            ResourceLocation attId = entry.getKey();
+            ItemStack stack = AttachmentItemBuilder.create().setId(attId).build();
             boolean allowed = iGun.allowAttachment(gun, stack);
-            // 白名单管的永远是"这把枪能不能装这个件"，随意配件放开的是"手上有没有实物" ——
-            // 两件事别混。所以生效时不在白名单里的件**直接不列**：列出来就是在暗示这把枪能装它
-            // （实机反馈过：列表里出现了"不该出现在这把枪上"的配件）。
             if (!allowed && liberate) {
                 continue;
             }
             AllowState allow = allowed
                     ? AllowState.OK
                     : (noWhitelist ? AllowState.NO_WHITELIST : AllowState.NOT_LISTED);
-            if (!searchQuery.isBlank() && !matchesQuery(nameOf(stack))) {
+            String displayName = nameOf(stack);
+            if (!lowerQuery.isEmpty() && !displayName.toLowerCase(Locale.ROOT).contains(lowerQuery)) {
                 continue;
             }
-            int invSlot = findInventorySlot(inventory, entry.getKey());
+            int invSlot = invSlots.getOrDefault(attId, -1);
+            LiberateBridge.ExternalCandidate ext = externalById.get(attId);
+            boolean virtualOem = allow == AllowState.OK && invSlot < 0 && ext == null
+                    && !attId.equals(equippedId)
+                    && Tacz120Compat.isVirtualOemAvailable(gun, iGun, type, attId);
+            boolean locked = unlockMode && !LiberateBridge.isUnlocked(gun, attId);
+            boolean isEquipped = attId.equals(equippedId);
+            boolean hasOwnedAccess = isEquipped || invSlot >= 0 || ext != null || virtualOem;
+
             if (allow == AllowState.OK) {
-                // 生存模式只列真正带在身上的：装配件要把背包槽位发给服务端，没带在身上的
-                // 点了也装不上。创造模式列全部，没带在身上的在列表里标灰（能预览、装不上）。
-                // 随意配件是这条规则的例外：它不需要实物，所以生存模式也整列列出、且都算可用。
-                if (!liberate && invSlot < 0 && !player.isCreative()) {
+                if (unlockMode) {
+                    if (locked && !creative && !isEquipped) {
+                        continue;
+                    }
+                } else if (!creative && !liberate && ownedOnly && !hasOwnedAccess) {
+                    // 生存模式默认仅显示已拥有（背包 / 外部容器 / 原厂虚拟 / 已装配）配件，可在设置中切换
                     continue;
                 }
-            } else if (invSlot < 0) {
-                // 不可安装那组只在"玩家真有"时出现，创造模式的"全都看得见"不适用于它。
-                continue;
+            } else {
+                // 仅在关闭「生存仅显示已拥有」时保留背包中不兼容件的提示，默认保持列表清爽
+                if (invSlot < 0 || (!creative && !liberate && ownedOnly)) {
+                    continue;
+                }
             }
-            // 改善量只对能装的算：不可安装的组合不存在，"装上之后"是一组没有意义的数。
             double improvement = allow != AllowState.OK || stat == null
                     ? 0 : measureImprovement(stat, gun, iGun, gunData, base, stack);
-            // 筛选：只看比"现在装着的"更好的。刻意不区分是否拥有 —— 拥有性是生存/创造规则的
-            // 职责（上面那一行已经在管），在这里再滤一次只会让创造模式下的列表行为变得难以解释。
             if (allow == AllowState.OK && stat != null && onlyImproving && improvement <= 0) {
                 continue;
             }
-            found.add(new Candidate(stack, invSlot, allow, nameOf(stack),
-                    entry.getKey().getNamespace(), improvement));
+            found.add(new Candidate(stack, invSlot, allow, displayName,
+                    attId.getNamespace(), improvement, ext, virtualOem, locked, isEquipped));
         }
-        found.sort(candidateComparator());
+
+        found.sort(candidateComparator(creative, liberate));
         candidates.clear();
         candidates.addAll(found);
-        // 安装/卸下后服务端会触发 init() 重建列表；不要回到顶部，也不要丢掉当前选中项
-        // （如果它还在列表里）。scroll 保留，drawCandidateList 会按新长度夹取。
+
+        cachedFirstCreative = -1;
+        cachedFirstBlocked = -1;
+        cachedHasNoWhitelist = false;
+        boolean hasDirectOwned = false;
+        for (int i = 0; i < candidates.size(); i++) {
+            Candidate c = candidates.get(i);
+            if (c.allow() != AllowState.OK) {
+                if (cachedFirstBlocked < 0) {
+                    cachedFirstBlocked = i;
+                }
+                if (c.allow() == AllowState.NO_WHITELIST) {
+                    cachedHasNoWhitelist = true;
+                }
+                continue;
+            }
+            if (c.equipped() || c.invSlot() >= 0 || c.external() != null || c.virtualOem()) {
+                hasDirectOwned = true;
+            } else if (hasDirectOwned && cachedFirstCreative < 0 && !liberate && (creative || !ownedOnly)) {
+                cachedFirstCreative = i;
+            }
+        }
+
         selected = 0;
         if (previousId != null) {
             for (int i = 0; i < candidates.size(); i++) {
@@ -782,31 +820,7 @@ public class ZtRefitScreen extends GunRefitScreen {
         samplesDirty = true;
     }
 
-    /**
-     * 枪的 {@code allow_attachment_tags} 是不是空的。TACZ 自己的注释写着"为空说明目前没有任何
-     * 可以装的配件"（{@code AllowAttachmentTagMatcher.match0}），所以这就是「这里装不了配件」
-     * 那一档的判据 —— 与它给出的兼容判定同源，两句说辞不会打架。
-     *
-     * <p>代价：又多了一个 TACZ 内部类的接触点。这条记在 issue #13 的盘点上，属于"收不掉、
-     * 只能集中 + 告警"的那一类。</p>
-     */
-    private static boolean whitelistEmpty(@Nullable ResourceLocation gunId) {
-        if (gunId == null) {
-            // 枪 id 都拿不到（理论上不该发生）：退回"白名单非空"，说得保守一点。
-            return false;
-        }
-        Set<String> tags = CommonAssetsManager.get().getAllowAttachmentTags(gunId);
-        return tags == null || tags.isEmpty();
-    }
-
-    /**
-     * 候选排序：**已拥有的（可用）配件永远置顶**，其次才按玩家选的排序方式。
-     *
-     * <p>置顶是独立的一层、优先级高于排序方式：创造模式下列表里混着大量没带在身上的配件
-     * （图标盖灰、点了装不上），把真正能装的排到最前面，少滚一半列表。生存模式下列表本来
-     * 就只剩背包里的，这一层退化成空操作。</p>
-     */
-    private Comparator<Candidate> candidateComparator() {
+    private Comparator<Candidate> candidateComparator(boolean creative, boolean liberate) {
         Comparator<Candidate> byField;
         if (sortKey.isName()) {
             byField = Comparator.comparing((Candidate c) -> c.name().toLowerCase(Locale.ROOT))
@@ -815,22 +829,31 @@ public class ZtRefitScreen extends GunRefitScreen {
             byField = Comparator.comparing((Candidate c) -> c.modId().toLowerCase(Locale.ROOT))
                     .thenComparing(c -> c.name().toLowerCase(Locale.ROOT));
         } else {
-            // 参数排序：improvement 已经是"越大越好"（见 StatCatalog），所以"优→劣"要的是**降序**——
-            // 与名称/模组的 A-Z（升序）恰好相反，方向开关的语义在两种排序下不一样，见下面。
-            // 同分按名字兜底：否则连续两帧重建（切槽位、改搜索）可能给出不同顺序，看着像抖动。
-            byField = Comparator.comparingDouble((Candidate c) -> c.improvement())
+            byField = Comparator.comparingDouble(Candidate::improvement)
                     .thenComparing(c -> c.name().toLowerCase(Locale.ROOT));
         }
-        // 方向开关的两种含义：名称/模组下 sortBestFirst = A-Z（升序），
-        // 参数项下 sortBestFirst = 优→劣（降序）。不区分的话，按后坐力排序会变成"最差的在最前"。
         boolean ascending = sortKey.isName() || sortKey.isMod() ? sortBestFirst : !sortBestFirst;
         if (!ascending) {
             byField = byField.reversed();
         }
-        Comparator<Candidate> usable = Comparator.comparingInt((Candidate c) -> c.invSlot() >= 0 ? 0 : 1)
-                .thenComparing(byField);
-        // 不可安装的那一组固定按名字排：它们不参与"按参数""方向"这些候选语义 —— 那是"选哪个装"
-        // 的问题，而它们装不上。放在列表里只为解释"手里这件为什么装不上"（见 issue #6）。
+        Comparator<Candidate> usable = Comparator.comparingInt((Candidate c) -> {
+            if (c.locked()) {
+                return 5;
+            }
+            if (c.equipped()) {
+                return 0;
+            }
+            if (c.invSlot() >= 0) {
+                return 1;
+            }
+            if (c.external() != null) {
+                return 2;
+            }
+            if (c.virtualOem()) {
+                return 3;
+            }
+            return (creative || liberate) ? 4 : 5;
+        }).thenComparing(byField);
         Comparator<Candidate> blocked = Comparator.comparing(c -> c.name().toLowerCase(Locale.ROOT));
         return (a, b) -> {
             boolean okA = a.allow() == AllowState.OK;
@@ -842,16 +865,14 @@ public class ZtRefitScreen extends GunRefitScreen {
         };
     }
 
-    /**
-     * 当前枪械状态的属性缓存，作为"改善量"的对比基准。
-     *
-     * <p>整轮列表重建只跑这一次 —— 每个候选各跑一次就已经够了（它们共享同一把枪、
-     * 只是换掉同一个槽位）。</p>
-     *
-     * <p>包在 try 里：{@link AttachmentCacheProperty#eval} 会把全部 16 个 modifier 都算一遍，
-     * 枪包里任何一项数据畸形（例如后坐力曲线缺帧）都会在这里抛 NPE。那是数据问题，
-     * 不该把界面带崩 —— 返回 null，调用方退化成"这一轮没有参数排序"。</p>
-     */
+    private static boolean whitelistEmpty(@Nullable ResourceLocation gunId) {
+        if (gunId == null) {
+            return false;
+        }
+        Set<String> tags = CommonAssetsManager.get().getAllowAttachmentTags(gunId);
+        return tags == null || tags.isEmpty();
+    }
+
     @Nullable
     private static AttachmentCacheProperty baseCache(ItemStack gun, @Nullable GunData gunData) {
         if (gunData == null) {
@@ -866,17 +887,6 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
     }
 
-    /**
-     * 量"这个候选件装上之后"对该参数的**边际**改善量（正数 = 比现在装着的强）。
-     *
-     * <p>克隆枪栈 + 在内存里装件 + 求值，不落 NBT、不发 packet（与虚拟装配同一条路子）。
-     * 代价说明：{@code eval} 会遍历枪上全部配件槽把 16 个 modifier 重算一遍，TACZ 类注释
-     * 写明"不应该频繁调用"——所以它只在列表重建时跑（切槽位 / 改搜索 / 改排序），不是每帧。</p>
-     *
-     * <p>为什么不直接用 {@link StatCatalog#read} 的绝对值当改善量：那量的是"相对裸枪"，
-     * 会把"比裸枪好、但不如当前已装件"的候选也算成改善。要的是"比现在更好"，
-     * 所以拿装前装后两份 cache 相减。</p>
-     */
     private static double measureImprovement(StatCatalog.StatDef stat, ItemStack gun, IGun iGun,
                                              GunData gunData, AttachmentCacheProperty base,
                                              ItemStack candidate) {
@@ -891,9 +901,20 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
     }
 
-    /** 搜索匹配：本地化后的显示名，大小写不敏感的子串。玩家搜的是眼睛看到的名字。 */
-    private boolean matchesQuery(String name) {
-        return name.toLowerCase(Locale.ROOT).contains(searchQuery.toLowerCase(Locale.ROOT));
+    /** 轻量 O(41) 背包配件签名：服务端安装/卸下回包后立即触发候选列表与增高架/变体自动刷新。 */
+    private static int inventoryAttachmentSignature(Inventory inventory) {
+        int hash = 1;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack item = inventory.getItem(i);
+            IAttachment att = IAttachment.getIAttachmentOrNull(item);
+            if (att != null) {
+                ResourceLocation id = att.getAttachmentId(item);
+                hash = 31 * hash + i;
+                hash = 31 * hash + (id == null ? 0 : id.hashCode());
+                hash = 31 * hash + item.getCount();
+            }
+        }
+        return hash;
     }
 
     private static int findInventorySlot(Inventory inventory, ResourceLocation id) {
@@ -906,19 +927,85 @@ public class ZtRefitScreen extends GunRefitScreen {
         return -1;
     }
 
-    /**
-     * Pros/Cons 第一版：直接复用 TACZ 为配件预先拼好的成品文本
-     * （{@code AttachmentData.getModifier()} → {@code JsonProperty.getComponents()}），
-     * 按文本自带的颜色码分栏。
-     */
-    /**
-     * 详情条"这一条在说谁"：**悬停行优先，没有悬停就是选中件**。
-     *
-     * <p>issue #9 的细则 4：鼠标移出列表立刻回到 {@code selected}，不保持最后一次悬停 ——
-     * {@code selected} 是玩家有意按下的动作，移动鼠标不该改变"详情条在说谁"的长期状态。</p>
-     */
+    /** 概览枪械信息缓存（顶部标题、开火模式、弹容与真枪基础属性缓存）。 */
+    private void buildGunInfo() {
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        if (iGun == null) {
+            cachedGunBaseCache = null;
+            headerGunName = "";
+            headerCaliber = "";
+            headerGunType = "";
+            headerInstalledCount = 0;
+            headerAllowedCount = 0;
+            headerAmmoCapacity = 0;
+            headerFireMode = "";
+            gunInfoId = null;
+            gunInfoTag = null;
+            return;
+        }
+        ResourceLocation id = iGun.getGunId(gun);
+        CompoundTag tag = gun.getTag();
+        if (id.equals(gunInfoId) && Objects.equals(gunInfoTag, tag)) {
+            return;
+        }
+        gunInfoId = id;
+        gunInfoTag = tag == null ? null : tag.copy();
+        headerGunName = gun.getHoverName().getString();
+        headerFireMode = I18n.get("gui.tacz.gun_refit.property_diagrams."
+                + iGun.getFireMode(gun).name().toLowerCase(Locale.ROOT));
+
+        CommonGunIndex index = TimelessAPI.getCommonGunIndex(id).orElse(null);
+        if (index == null) {
+            cachedGunBaseCache = null;
+            headerCaliber = "";
+            headerGunType = "";
+            headerAmmoCapacity = 0;
+            headerInstalledCount = 0;
+            headerAllowedCount = 0;
+            return;
+        }
+        GunData gunData = index.getGunData();
+        headerCaliber = AmmoItemBuilder.create().setId(gunData.getAmmoId()).build().getHoverName().getString();
+        headerGunType = I18n.get("tacz.type." + index.getType() + ".name");
+        headerAmmoCapacity = ammoCapacity(gun, gunData);
+        cachedGunBaseCache = baseCache(gun, gunData);
+
+        int installedCount = 0;
+        int allowedCount = 0;
+        for (AttachmentType slotType : SLOT_TYPES) {
+            if (iGun.allowAttachmentType(gun, slotType)) {
+                allowedCount++;
+                if (!iGun.getAttachment(gun, slotType).isEmpty()) {
+                    installedCount++;
+                }
+            }
+        }
+        headerInstalledCount = installedCount;
+        headerAllowedCount = allowedCount;
+        activeAdapterNames.clear();
+        for (AttachmentType slotType : SLOT_TYPES) {
+            if (iGun.allowAttachmentType(gun, slotType)) {
+                String adapterName = Tacz120Compat.activeAdapterShortName(gun, slotType);
+                if (adapterName != null) {
+                    activeAdapterNames.put(slotType, adapterName);
+                }
+            }
+        }
+    }
+
+    private static int ammoCapacity(ItemStack gun, GunData gunData) {
+        int count = com.tacz.guns.util.AttachmentDataUtils.getAmmoCountWithAttachment(gun, gunData);
+        IGun iGun = IGun.getIGunOrNull(gun);
+        boolean inBarrel = gunData.getBolt() != Bolt.OPEN_BOLT && iGun != null && iGun.hasBulletInBarrel(gun);
+        return inBarrel ? count + 1 : count;
+    }
+
     @Nullable
     private Candidate previewCandidate() {
+        if (!candidateListVisible()) {
+            return null;
+        }
         if (hoveredRow >= 0 && hoveredRow < candidates.size()) {
             return candidates.get(hoveredRow);
         }
@@ -926,20 +1013,17 @@ public class ZtRefitScreen extends GunRefitScreen {
     }
 
     /**
-     * 详情条的统一入口：按"枪 + NBT + 预览件"这个三元组重算整条（Pros/Cons + 变化列），
-     * 命中缓存就什么都不做。
-     *
-     * <p>Pros/Cons 原来是在 {@code render()} 里**每帧无条件**跑的（两次 {@code eval}），现在与
-     * 变化列共用同一个键、同一次重算 —— issue #9 细则 3 说的"同一个入口，改一次比改两次便宜"
-     * 就是这里，顺带还掉 session-context 里登记的那笔性能债。</p>
+     * 刷新左下塔科夫条形属性面板与悬停配件 Pros/Cons（按「枪 + NBT + 预览件」三元组缓存，零逐帧 eval）。
      */
     private void refreshPreview() {
+        buildGunInfo();
         ItemStack gun = gunStack();
         IGun iGun = IGun.getIGunOrNull(gun);
         Candidate preview = previewCandidate();
+        boolean validPreview = preview != null && preview.allow() == AllowState.OK;
         ResourceLocation gunId = iGun == null ? null : iGun.getGunId(gun);
         CompoundTag tag = gun.getTag();
-        ResourceLocation itemId = preview == null ? null : attachmentIdOf(preview.stack());
+        ResourceLocation itemId = validPreview ? attachmentIdOf(preview.stack()) : null;
         if (Objects.equals(gunId, deltaGunId) && Objects.equals(deltaGunTag, tag)
                 && Objects.equals(deltaItemId, itemId)) {
             return;
@@ -947,128 +1031,167 @@ public class ZtRefitScreen extends GunRefitScreen {
         deltaGunId = gunId;
         deltaGunTag = tag == null ? null : tag.copy();
         deltaItemId = itemId;
-        deltaScroll = 0;
-        infoExtra.clear();
+        previewingCandidate = validPreview;
+        statScroll = 0;
+        statBars.clear();
         pros.clear();
         cons.clear();
         neutral.clear();
-        if (preview == null || iGun == null) {
-            return;
-        }
-        if (preview.allow() != AllowState.OK) {
-            // 不可安装的件不给 Pros/Cons 与参数：那是"装上之后"的账，而这个组合不存在
-            //（与 #9 拒绝"一把不存在的枪配一组真实的数"同一条理由）。
-            return;
-        }
-        if (ZtConfig.PROS_CONS_MODE.get() == ZtConfig.ProsConsMode.TACZ_TEXT) {
-            computeProsConsTaczText(preview);
-        } else {
-            computeProsConsDelta(preview);
-        }
-        computeParamChanges(preview, gun, iGun);
-    }
 
-    /** 配件 id；拿不到给 null（详情条缓存键用）。 */
-    @Nullable
-    private static ResourceLocation attachmentIdOf(ItemStack stack) {
-        IAttachment attachment = IAttachment.getIAttachmentOrNull(stack);
-        return attachment == null ? null : attachment.getAttachmentId(stack);
-    }
+        if (iGun == null || gunId == null) {
+            return;
+        }
+        CommonGunIndex gunIndex = TimelessAPI.getCommonGunIndex(gunId).orElse(null);
+        GunData gunData = gunIndex == null ? null : gunIndex.getGunData();
+        if (gunData == null || cachedGunBaseCache == null) {
+            return;
+        }
 
-    private void computeProsConsTaczText(Candidate preview) {
-        ItemStack candidate = preview.stack();
-        IAttachment iAttachment = IAttachment.getIAttachmentOrNull(candidate);
-        if (iAttachment == null) {
-            return;
+        ItemStack withCandidate = null;
+        AttachmentCacheProperty modifiedCache = null;
+        if (validPreview) {
+            try {
+                withCandidate = gun.copy();
+                iGun.installAttachment(withCandidate, preview.stack());
+                modifiedCache = baseCache(withCandidate, gunData);
+            } catch (RuntimeException ignored) {
+                withCandidate = null;
+                modifiedCache = null;
+            }
         }
-        ResourceLocation id = iAttachment.getAttachmentId(candidate);
-        TimelessAPI.getClientAttachmentIndex(id).ifPresent(index -> {
-            AttachmentData data = index.getData();
-            data.getModifier().forEach((modifierId, property) -> {
-                for (Component component : property.getComponents()) {
-                    String text = "[" + modifierId + "] " + component.getString();
-                    TextColor color = component.getStyle().getColor();
-                    if (color != null && color.getValue() == 0x55FF55) {
-                        pros.add(text);
-                    } else if (color != null && color.getValue() == 0xFF5555) {
-                        cons.add(text);
-                    } else {
-                        neutral.add(text);
-                    }
-                }
-            });
-        });
-    }
 
-    /**
-     * 默认模式：自算 delta。
-     *
-     * <p>把候选配件装到枪的**副本**上，分别算两份 {@link AttachmentCacheProperty}，
-     * 逐属性比较 {@code modifier()} 的差值；差值符号配合 {@code positivelyBetter}
-     * 决定进 Pros 还是 Cons。</p>
-     *
-     * <p>增量文本<b>优先直接取 TACZ 自己算好的那段</b>（见 {@link #deltaTextOf}）：它已经按
-     * 各属性自己的规则换算过并带好单位，跟原生属性条完全对齐。解析不到时才退回自算 +
-     * {@link #unitOf} 的近似写法。</p>
-     */
-    private void computeProsConsDelta(Candidate preview) {
-        LocalPlayer player = getMinecraft().player;
-        if (player == null) {
-            return;
-        }
-        ItemStack gun = gunStack();
-        IGun iGun = IGun.getIGunOrNull(gun);
-        if (iGun == null) {
-            return;
-        }
-        ItemStack candidate = preview.stack();
-        GunData gunData = TimelessAPI.getCommonGunIndex(iGun.getGunId(gun))
-                .map(CommonGunIndex::getGunData).orElse(null);
-        if (gunData == null) {
-            return;
-        }
-        AttachmentCacheProperty base = new AttachmentCacheProperty();
-        base.eval(gun, gunData);
-        ItemStack withCandidate = gun.copy();
-        iGun.installAttachment(withCandidate, candidate);
-        AttachmentCacheProperty modified = new AttachmentCacheProperty();
-        modified.eval(withCandidate, gunData);
+        // 用 TACZ 原生 DiagramsData 构建完整条形属性行（概览态与悬停对比态共用同一数据源）
+        List<StatBarRow> changedRows = new ArrayList<>();
+        List<StatBarRow> unchangedRows = new ArrayList<>();
+        boolean compareMode = validPreview && withCandidate != null && modifiedCache != null;
+        final ItemStack afterGun = withCandidate;
+        final AttachmentCacheProperty afterCache = modifiedCache;
 
         AttachmentPropertyManager.getModifiers().forEach((id, modifier) -> {
-            List<IAttachmentModifier.DiagramsData> before = modifier.getPropertyDiagramsData(gun, gunData, base);
-            List<IAttachmentModifier.DiagramsData> after =
-                    modifier.getPropertyDiagramsData(withCandidate, gunData, modified);
-            for (int i = 0; i < before.size() && i < after.size(); i++) {
-                IAttachmentModifier.DiagramsData old = before.get(i);
-                IAttachmentModifier.DiagramsData now = after.get(i);
-                double delta = now.modifier().doubleValue() - old.modifier().doubleValue();
-                if (Math.abs(delta) < 1.0E-6) {
-                    continue;
+            try {
+                List<IAttachmentModifier.DiagramsData> beforeList =
+                        modifier.getPropertyDiagramsData(gun, gunData, cachedGunBaseCache);
+                List<IAttachmentModifier.DiagramsData> afterList = compareMode
+                        ? modifier.getPropertyDiagramsData(afterGun, gunData, afterCache)
+                        : beforeList;
+                for (int i = 0; i < beforeList.size(); i++) {
+                    IAttachmentModifier.DiagramsData old = beforeList.get(i);
+                    IAttachmentModifier.DiagramsData now = i < afterList.size() ? afterList.get(i) : old;
+                    String title = I18n.get(old.titleKey());
+                    double basePct = Mth.clamp(old.defaultPercent(), 0.0, 1.0);
+                    double currPct = Mth.clamp(old.defaultPercent() + old.modifierPercent(), 0.0, 1.0);
+                    double nextPct = Mth.clamp(now.defaultPercent() + now.modifierPercent(), 0.0, 1.0);
+                    double oldMod = old.modifier().doubleValue();
+                    double newMod = now.modifier().doubleValue();
+                    double delta = newMod - oldMod;
+                    boolean changed = compareMode && Math.abs(delta) > 1.0E-6;
+                    boolean better = (delta > 0) == old.positivelyBetter();
+
+                    // 提取干净数值与增量文本
+                    String currText = stripSectionCodes(selectDiagramString(old, oldMod));
+                    String nextBaseVal = primaryValueOf(selectDiagramString(now, newMod));
+                    String deltaStr = "";
+                    if (changed) {
+                        deltaStr = formatDiffToken(old, now, delta);
+                        if (ZtConfig.PROS_CONS_MODE.get() != ZtConfig.ProsConsMode.TACZ_TEXT) {
+                            (better ? pros : cons).add(title + " " + deltaStr);
+                        }
+                    }
+
+                    StatBarRow row = new StatBarRow(
+                            title, basePct, currPct, nextPct,
+                            oldMod, delta, old.positivelyBetter(),
+                            currText, nextBaseVal, deltaStr, changed, better);
+                    if (changed) {
+                        changedRows.add(row);
+                    } else {
+                        unchangedRows.add(row);
+                    }
                 }
-                // 增量的符号决定取 positively 还是 negative 那一份成品文本
-                String deltaText = deltaTextOf(delta > 0 ? now.positivelyString() : now.negativeString());
-                String amount = deltaText != null ? deltaText
-                        : (delta > 0 ? "+" : "") + String.format("%.2f", delta) + unitOf(now.positivelyString());
-                String text = I18n.get(now.titleKey()) + " " + amount;
-                boolean better = (delta > 0) == now.positivelyBetter();
-                (better ? pros : cons).add(text);
+            } catch (RuntimeException ignored) {
+                // 第三方枪包/附属自定义 modifier 异常时跳过该项，保证界面稳定
             }
         });
+
+        // 悬停候选配件时把「发生改动的属性条」直接置顶，一眼看清改动！
+        statBars.addAll(changedRows);
+        statBars.addAll(unchangedRows);
+
+        if (validPreview && ZtConfig.PROS_CONS_MODE.get() == ZtConfig.ProsConsMode.TACZ_TEXT) {
+            computeProsConsTaczText(preview);
+        }
     }
 
-    /** TACZ 成品串里"括号内的增量"，如 {@code 85.0% §a(+15.0%)} 中的 {@code +15.0%}。 */
+    private static String selectDiagramString(IAttachmentModifier.DiagramsData d, double modVal) {
+        if (modVal > 1.0E-6) {
+            return d.positivelyString() != null ? d.positivelyString() : d.defaultString();
+        }
+        if (modVal < -1.0E-6) {
+            return d.negativeString() != null ? d.negativeString() : d.defaultString();
+        }
+        return d.defaultString() != null ? d.defaultString() : "";
+    }
+
     private static final Pattern DELTA_TOKEN = Pattern.compile("\\(([+-]?[\\d.]+)([^)]*)\\)");
 
-    /**
-     * 从 TACZ 成品文本里抠出它自己算好的增量（含符号与单位）。
-     *
-     * <p>为什么不再自己算：TACZ 的 {@code positivelyString} 形如 {@code 85.0% §a(+15.0%)}，
-     * 括号里的 {@code +15.0%} 就是原生属性条显示的增量 —— 数字已按该属性自己的规则换算过
-     * （百分号类属性乘了 100），单位也是原生的。早先拿 {@code modifier()} 相减再自己剥单位，
-     * 结果数字差 100 倍，且百分号类属性会剥出两个 {@code %}，显示成 {@code +0.15%%}。</p>
-     *
-     * @return {@code "+15.0%"} 这样的增量文本；解析不出来返回 {@code null}，由调用方退回旧写法
-     */
+    private static String stripSectionCodes(@Nullable String s) {
+        return s == null ? "" : s.replaceAll("§.", "").trim();
+    }
+
+    /** 提取 TACZ 成品串里的主数值（括号之前的部分，如 {@code "0.28s (-0.05s)"} → {@code "0.28s"}）。 */
+    private static String primaryValueOf(@Nullable String raw) {
+        String clean = stripSectionCodes(raw);
+        int paren = clean.indexOf('(');
+        return paren > 0 ? clean.substring(0, paren).trim() : clean;
+    }
+
+    /** 计算候选件相对当前枪的增量文字（含单位与正负号）。 */
+    private static String formatDiffToken(IAttachmentModifier.DiagramsData old,
+                                          IAttachmentModifier.DiagramsData now, double delta) {
+        // 如果当前枪该项原本无加成（old.modifier == 0），TACZ 自己算好的括号增量最准确（含百分比×100）
+        if (Math.abs(old.modifier().doubleValue()) < 1.0E-6) {
+            String raw = delta > 0 ? now.positivelyString() : now.negativeString();
+            String token = deltaTextOf(raw);
+            if (token != null) {
+                return token;
+            }
+        }
+        // 若已有配件加成，尝试从前后主数值直接相减，保留原单位与量纲（如 % / s / rpm / m/s）
+        String unit = unitOf(now.positivelyString() != null ? now.positivelyString() : now.defaultString());
+        Double oldNum = parseLeadingNumber(primaryValueOf(selectDiagramString(old, old.modifier().doubleValue())));
+        Double newNum = parseLeadingNumber(primaryValueOf(selectDiagramString(now, now.modifier().doubleValue())));
+        double shownDelta = (oldNum != null && newNum != null) ? (newNum - oldNum) : delta;
+        String sign = shownDelta > 0 ? "+" : "";
+        if (Math.abs(shownDelta - Math.rint(shownDelta)) < 0.005) {
+            return sign + Math.round(shownDelta) + unit;
+        }
+        return sign + String.format(Locale.ROOT, "%.2f", shownDelta) + unit;
+    }
+
+    @Nullable
+    private static Double parseLeadingNumber(String text) {
+        if (text.isEmpty()) {
+            return null;
+        }
+        int end = 0;
+        while (end < text.length()) {
+            char c = text.charAt(end);
+            if ((c >= '0' && c <= '9') || c == '.' || (end == 0 && (c == '-' || c == '+'))) {
+                end++;
+            } else {
+                break;
+            }
+        }
+        if (end == 0) {
+            return null;
+        }
+        try {
+            return Double.parseDouble(text.substring(0, end));
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
     @Nullable
     private static String deltaTextOf(@Nullable String taczString) {
         if (taczString == null) {
@@ -1082,20 +1205,42 @@ public class ZtRefitScreen extends GunRefitScreen {
         return token.isBlank() ? null : token;
     }
 
-    /** 从 TACZ 成品文本里剥出单位残留：去掉色码、数字、正负号、括号与空白后剩下的字母。 */
-    private static String unitOf(String sample) {
+    private static String unitOf(@Nullable String sample) {
+        if (sample == null) {
+            return "";
+        }
         String stripped = sample.replaceAll("§.", "").replaceAll("[0-9.+\\-()\\s]", "");
         if (stripped.isEmpty() || stripped.length() > 4) {
             return "";
         }
-        // 百分号类属性的成品串里有两个 %（值一个、增量一个），剥出来会重复
         return stripped.chars().allMatch(c -> c == '%') ? "%" : stripped;
     }
 
-    /**
-     * 对照用：从实时缓存取 {@code DiagramsData}，把 {@code positivelyString} /
-     * {@code negativeString} 的**原文**（含 {@code §a} / {@code §c} 色码）拿出来看渲染效果。
-     */
+    private void computeProsConsTaczText(Candidate preview) {
+        ItemStack candidate = preview.stack();
+        IAttachment iAttachment = IAttachment.getIAttachmentOrNull(candidate);
+        if (iAttachment == null) {
+            return;
+        }
+        ResourceLocation id = iAttachment.getAttachmentId(candidate);
+        TimelessAPI.getClientAttachmentIndex(id).ifPresent(index -> {
+            AttachmentData data = index.getData();
+            data.getModifier().forEach((modifierId, property) -> {
+                for (Component component : property.getComponents()) {
+                    String text = component.getString();
+                    TextColor color = component.getStyle().getColor();
+                    if (color != null && color.getValue() == 0x55FF55) {
+                        pros.add(text);
+                    } else if (color != null && color.getValue() == 0xFF5555) {
+                        cons.add(text);
+                    } else {
+                        neutral.add(text);
+                    }
+                }
+            });
+        });
+    }
+
     private void computeSamples() {
         samples.clear();
         samplesDirty = false;
@@ -1127,19 +1272,17 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
     }
 
-    // ---------------------------------------------------------------- 渲染
+    // ---------------------------------------------------------------- 主渲染流程
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         updateThemeTransition();
+        updatePanelAnimations();
         super.render(graphics, mouseX, mouseY, partialTick);
-        // 先抓这一帧的世界/枪画面，再画面板；面板里的玻璃底才有东西可模糊
         trackMotionBudget();
         updateScreenBlur();
         rebuildCandidates();
         refreshPreview();
-        // 装了 TACZ Addon 但桥接不上：那条规则下的装件是**静默**失败的（服务端不回声，客户端却会响会弹条），
-        // 进界面时说一次 —— 不说的话这就是一次"我们的 bug"式投诉（issue #18 正是这么来的）
         if (!liberateWarned && LiberateBridge.addonPresent() && !LiberateBridge.ready()) {
             liberateWarned = true;
             notify(I18n.get("gui.z_tweaks.refit.msg.liberate_unbridged"));
@@ -1148,200 +1291,2126 @@ public class ZtRefitScreen extends GunRefitScreen {
             computeSamples();
         }
         pendingTooltip = null;
-        // 枪本体是 3D 世界里的渲染，压一层极淡的上下暗角把界面压出层次，同时不遮挡枪
+
+        // 1. 上下柔和暗角，衬托 3D 枪械轮廓与顶部居中标题
         drawVignette(graphics);
-        // 氛围粒子：背景层在 3D 与面板之间，前景层画完详情条后再补（见下）
+
+        // 2. 氛围粒子背景层
         ambientEffects.update(activeEffect(), this.width, this.height, effectForegroundArea());
         ambientEffects.renderBackground(graphics);
-        drawSlotBar(graphics, mouseX, mouseY);
-        // 概览态不画候选框：空面板 + "0" 徽标是纯噪音。隐藏后那块区域交还给 3D 预览的拖拽/滚轮。
-        if (candidateListVisible()) {
-            drawCandidateList(graphics, mouseX, mouseY, partialTick);
+
+        // 3. 顶部居中塔科夫「武器改装」标题 + 枪名/口径副标题
+        drawModdingTitle(graphics);
+
+        // 4. 环绕 3D 枪身的塔科夫浮动挂点方格 + 实时引导线 + 锚点圆点（图三核心视觉）
+        rebuildCalloutNodes();
+        drawTarkovCalloutSlots(graphics, mouseX, mouseY);
+
+        // 5. 右侧配件抽屉（带 190ms 平滑滑入/滑出动画）
+        hoveredAdapter = null;
+        hoveredVariant = null;
+        if (drawerAnimValue > 0.01f) {
+            drawCandidateDrawer(graphics, mouseX, mouseY, partialTick);
         } else {
             hoveredRow = -1;
         }
-        syncPreview();
-        drawDetail(graphics, mouseX, mouseY);
-        // 前景粒子压在面板之上，但只裁在 3D 预览区；菜单/弹条随后绘制，仍在最上层
+
+        // 6. 左下紧凑塔科夫条形属性面板（带 190ms 平滑横向收起/展开动画，收起后上下高度不变）
+        drawStatPanel(graphics, mouseX, mouseY);
+
+        // 7. 右下角塔科夫操作指引 / 复位视角快捷条（抽屉收起时展示）
+        drawBottomControlsBar(graphics, mouseX, mouseY);
+
+        // 8. 氛围粒子前景层（裁在 3D 预览区）
         ambientEffects.renderForeground(graphics);
+
         if (showNativeBars && ZtConfig.DEBUG_NATIVE_BARS.get()) {
-            GunPropertyDiagrams.draw(graphics, this.font, 11, 96);
+            GunPropertyDiagrams.draw(graphics, this.font, 11, 40);
         }
+
+        // 9. 顶层控制按钮与浮层（调试 HUD / 弹条 / 预设管理器 / 设置入口 / 确认框）
         drawOverlay(graphics);
-        // 预设那一层画在所有面板与浮层之上：按钮 → 弹层 → 确认面板 → 命名行（含保存按钮）。
-        // 画在最后 = 鼠标判定排最前（见 mouseClicked），也不会被调试 HUD 盖住。
         drawPresetButton(graphics, mouseX, mouseY);
-        drawThemeButton(graphics, mouseX, mouseY);
-        if (themeMenuOpen) {
-            drawThemeMenu(graphics, mouseX, mouseY);
-        }
+        drawSettingsButton(graphics, mouseX, mouseY);
+        hoveredPresetIndex = -1;
         if (presetMenuOpen) {
-            drawPresetMenu(graphics, mouseX, mouseY);
-        }
-        if (pendingPlan != null || pendingImport != null) {
+            drawPresetManager(graphics, mouseX, mouseY, partialTick);
+        } else if (pendingPlan != null || pendingImport != null) {
             drawPresetConfirm(graphics, mouseX, mouseY);
         }
-        if (namingPreset && presetNameBox != null) {
-            presetNameBox.render(graphics, mouseX, mouseY, partialTick);
-            // 命名行右侧的"保存"：回车之外的第二个入口
-            button(graphics, this.font, presetSaveRect(), I18n.get("gui.z_tweaks.refit.preset.save_button"),
-                    !dragging && presetSaveRect().contains(mouseX, mouseY), true, true);
-        }
-        // 过渡压暗画在所有界面元素之上、tooltip 之下：把 0.5 处的 chrome/metrics 硬切藏掉
+        syncPreview();
         drawTransitionDim(graphics);
         flushTooltip(graphics);
     }
 
-    /**
-     * 顶部/底部极淡的纵向暗角。中段完全透明，保证转枪时枪不被糊住 ——
-     * 只给"上缘调色、下缘操作区"提供一点对比度。
-     */
-    private void drawVignette(GuiGraphics graphics) {
-        graphics.fillGradient(0, 0, this.width, 52, VIGNETTE, 0x00000000);
-        graphics.fillGradient(0, detailY() - 6, this.width, this.height, 0x00000000, ZtTheme.withAlpha(VIGNETTE, 0xAA));
-    }
-
-    /** 登记一个本帧末尾才渲染的 tooltip（绘制顺序：必须先画完所有面板）。 */
-    private void tooltip(Component text, int x, int y) {
-        pendingTooltip = text;
-        tooltipX = x;
-        tooltipY = y;
-    }
-
-    private void flushTooltip(GuiGraphics graphics) {
-        if (pendingTooltip != null) {
-            graphics.renderTooltip(this.font, pendingTooltip, tooltipX, tooltipY);
-            pendingTooltip = null;
+    /** 推进左下属性面板与右侧抽屉的 190ms cubic ease-out 滑入/滑出动画，并联动 3D 枪械轻微左移避让。 */
+    private void updatePanelAnimations() {
+        long now = System.nanoTime();
+        boolean instant = ZtConfig.MOTION.get() == ZtConfig.Motion.OFF;
+        if (Math.abs(statAnimValue - statAnimTarget) > 0.001f) {
+            if (instant) {
+                statAnimValue = statAnimTarget;
+            } else {
+                float t = Math.min(1f, (now - statAnimStartNs) / (float) PANEL_ANIM_NS);
+                float eased = 1f - (1f - t) * (1f - t) * (1f - t);
+                statAnimValue = Mth.lerp(eased, statAnimFrom, statAnimTarget);
+                if (t >= 1f) {
+                    statAnimValue = statAnimTarget;
+                }
+            }
         }
-    }
-
-    // ---------------------------------------------------------------- 布局快照
-
-    /**
-     * 重算布局。**唯一**消费布局常量与主题 metrics 的地方：槽位条 / 候选面板 / 详情条 /
-     * 按钮 / 列宽都从这里出，绘制与命中不再各算一套。
-     */
-    private void rebuildLayout() {
-        ThemeMetrics metrics = ZtUi.metrics();
-        // 480×270 是硬验收尺寸，也是 GUI scale 4 下最常见的逻辑尺寸：
-        // 行高 / 槽位 / 边距 / 列表宽度各收一档，详情条降到 64，给候选列表多留一行。
-        boolean compact = this.width < 560 || this.height < 320;
-        int pad = compact ? Math.min(metrics.panelPadding(), 5) : metrics.panelPadding();
-        int rowBase = compact ? 17 : ROW_H;
-        int rowH = Math.max(12, Math.round(rowBase * metrics.density()));
-        int menuRowH = Math.max(9, Math.round(MENU_ROW_H * metrics.density()));
-        int menuSepH = Math.max(2, Math.round(MENU_SEP_H * metrics.density()));
-        int slotBase = compact ? 20 : SLOT;
-        int slot = Math.max(14, Math.round(slotBase * metrics.density()));
-        int labelBase = compact ? 10 : SLOT_LABEL_H;
-        int slotLabelH = Math.max(9, Math.round(labelBase * metrics.density()));
-        int slotBarH = SLOT_PAD_TOP + slot + slotLabelH + SLOT_PAD_BOTTOM;
-        int slotBarTop = this.height - slotBarH - 6;
-
-        List<AttachmentType> types = slotTypes();
-        int step = slotStep(types, slot, pad);
-        int slotBarX0 = (this.width - types.size() * step) / 2;
-
-        int detailH = compact ? 64 : DETAIL_H;
-        int slotGap = compact ? Math.min(metrics.slotGap(), 8) : metrics.slotGap();
-        int detailY = slotBarTop - slotGap - detailH;
-        int listH = Math.max(64, detailY - 8 - 26);
-        int listW = compact ? Math.max(150, Math.round(this.width * 0.34f)) : LIST_W;
-        int listX = this.width - listW - pad;
-
-        Rect preset = new Rect(pad, 4, 64, 14);
-        Rect theme = new Rect(preset.x() + preset.w() + 4, preset.y(), preset.w(), preset.h());
-        Rect presetName = new Rect(preset.x(), preset.y() + preset.h() + 2, 108, 12);
-        Rect presetSave = new Rect(presetName.x() + presetName.w() + 4, presetName.y(), 40, 12);
-
-        Rect slotBar = new Rect(slotBarX0 - 6, slotBarTop, types.size() * step + 12, slotBarH);
-        List<Rect> slots = new ArrayList<>(types.size());
-        for (int i = 0; i < types.size(); i++) {
-            int cell = slotBarX0 + i * step;
-            slots.add(new Rect(cell + (step - slot) / 2, slotBarTop + SLOT_PAD_TOP, slot, slot));
+        if (Math.abs(drawerAnimValue - drawerAnimTarget) > 0.001f) {
+            if (instant) {
+                drawerAnimValue = drawerAnimTarget;
+            } else {
+                float t = Math.min(1f, (now - drawerAnimStartNs) / (float) PANEL_ANIM_NS);
+                float eased = 1f - (1f - t) * (1f - t) * (1f - t);
+                drawerAnimValue = Mth.lerp(eased, drawerAnimFrom, drawerAnimTarget);
+                if (t >= 1f) {
+                    drawerAnimValue = drawerAnimTarget;
+                }
+            }
         }
-
-        Rect list = new Rect(listX, 26, listW, listH);
-        Rect search = new Rect(list.x() + 4, footerY(list),
-                list.w() - 8 - SORT_W - SORT_GAP, SEARCH_H);
-        Rect sort = new Rect(search.x() + search.w() + SORT_GAP, search.y(), SORT_W, SEARCH_H);
-
-        Rect detail = new Rect(pad, detailY, this.width - pad * 2, detailH);
-        Rect install = new Rect(pad + (this.width - pad * 2) - 136, detailY + detailH - 16, 64, 14);
-        Rect unload = new Rect(pad + (this.width - pad * 2) - 68, detailY + detailH - 16, 64, 14);
-
-        float leftRatio = compact ? Math.min(metrics.detailLeftRatio(), 0.38f)
-                : metrics.detailLeftRatio();
-        int leftWidth = (int) (detail.w() * leftRatio);
-        int columnWidth = (detail.w() - leftWidth - DETAIL_RIGHT_RESERVE) / 3;
-        int[] columns = new int[3];
-        for (int i = 0; i < columns.length; i++) {
-            columns[i] = detail.x() + leftWidth + DETAIL_LEFT_GAP
-                    + i * (columnWidth + DETAIL_COLUMN_GAP);
+        // 同步 TACZ 原生特写视角：若切槽时恰好处于开屏 250ms 或上一次切镜过渡中被 RefitTransform 拒绝，
+        // 这里每帧自动补发，确保特写视角 100% 精准切到位、绝不卡在概览态！
+        if (RefitTransform.getCurrentTransformType() != activeSlot) {
+            RefitTransform.changeRefitScreenView(activeSlot);
         }
-
-        this.layout = new RefitLayout(this.width, this.height, pad, metrics.slotGap(),
-                metrics.infoFontScale(), rowH, menuRowH, menuSepH,
-                LIST_HEADER, LIST_FOOTER, slot, step,
-                preset, theme, presetName, presetSave,
-                slotBar, List.copyOf(slots), list, search, sort,
-                detail, install, unload, leftWidth, columnWidth, columns);
-    }
-
-    /** 布局未建时兜底；正常路径上 {@code init()} 会先重算。 */
-    private RefitLayout layout() {
-        if (layout == null) {
-            rebuildLayout();
-        }
-        return layout;
-    }
-
-    /** 主题在屏内切换后，把原生控件挪到新布局上（自绘部分已经读新快照）。 */
-    private void relayoutWidgets() {
+        // 特写模式下完全交由 TACZ 原生特写取景定位，不再额外横向偏移破坏枪包作者调好的特写构图
+        OrbitCamera.setDrawerShiftX(0f);
+        // 搜索框跟随右侧抽屉同步滑动（为左侧 5×5 放大镜图标留位）
         if (this.searchBox != null) {
-            Rect search = searchRect();
-            this.searchBox.setX(search.x());
-            this.searchBox.setY(search.y());
-            this.searchBox.setWidth(search.w());
+            Rect sr = animatedSearchRect();
+            this.searchBox.setX(sr.x() + 12);
+            this.searchBox.setY(sr.y() + 2);
+            this.searchBox.visible = drawerAnimValue > 0.25f && activeSlot != AttachmentType.NONE;
         }
-        // 激光滑块组的内部排布在 TACZ 手里：整组丢掉、按新布局重建，别逐个 setX/setY 猜
-        if (this.laserSliders != null) {
-            removeWidget(this.laserSliders.getHueSlider());
-            removeWidget(this.laserSliders.getSaturationSlider());
-            this.laserSliders = null;
-            addLaserSliders();
+        if (this.presetNameBox != null) {
+            Rect nr = presetManagerInputRect();
+            this.presetNameBox.setX(nr.x() + 4);
+            this.presetNameBox.setY(nr.y() + 2);
+            this.presetNameBox.setWidth(Math.max(8, nr.w() - 8));
+            this.presetNameBox.visible = presetMenuOpen && pendingPlan == null && pendingImport == null;
         }
     }
 
-    /** 屏幕空间毛玻璃的开关：主题声明 + 配置 + 帧率降级 + 必须是 GLASS 表面。 */
+    private void startStatAnim(boolean collapse) {
+        statsCollapsed = collapse;
+        statAnimFrom = statAnimValue;
+        statAnimTarget = collapse ? 0f : 1f;
+        statAnimStartNs = System.nanoTime();
+    }
+
+    private void startDrawerAnim(boolean open) {
+        drawerAnimFrom = drawerAnimValue;
+        drawerAnimTarget = open ? 1f : 0f;
+        drawerAnimStartNs = System.nanoTime();
+    }
+
+    /** 右下角塔科夫操作提示 + 拖拽视角后出现的「复位视角」按钮（克制极简）。 */
+    private void drawBottomControlsBar(GuiGraphics graphics, int mouseX, int mouseY) {
+        resetViewButtonRect = new Rect(0, 0, 0, 0);
+        if (drawerAnimValue > 0.25f) {
+            return;
+        }
+        int pad = layout().pad();
+        int right = this.width - pad;
+        int y = this.height - 12 - pad;
+        if (OrbitCamera.isDisplaced()) {
+            String label = I18n.get("gui.z_tweaks.refit.reset_view") + " (R)";
+            float sc = 0.76f;
+            int w = Math.round(this.font.width(label) * sc) + 12;
+            resetViewButtonRect = new Rect(right - w, y, w, 12);
+            boolean hover = !dragging && resetViewButtonRect.contains(mouseX, mouseY);
+            if (blurActive()) {
+                blurBackdrop(graphics, resetViewButtonRect.x(), resetViewButtonRect.y(), w, 12);
+            }
+            roundedFill(graphics, resetViewButtonRect.x(), resetViewButtonRect.y(), w, 12,
+                    hover ? ZtTheme.withAlpha(ACCENT, 0x36) : ZtTheme.withAlpha(PANEL_BOTTOM, blurActive() ? 0xA4 : 0xD8));
+            roundedBorder(graphics, resetViewButtonRect.x(), resetViewButtonRect.y(), w, 12,
+                    hover ? ACCENT : ZtTheme.withAlpha(ACCENT, 0x7A));
+            PoseStack pose = graphics.pose();
+            pose.pushPose();
+            pose.translate(resetViewButtonRect.x() + 6f, resetViewButtonRect.y() + 3f, 0);
+            pose.scale(sc, sc, 1f);
+            graphics.drawString(this.font, label, 0, 0, hover ? TEXT : ACCENT_LIGHT, false);
+            pose.popPose();
+            return;
+        }
+        if (!layout().compact()) {
+            String hint = I18n.get("gui.z_tweaks.refit.hint.controls");
+            float sc = 0.66f;
+            int sw = Math.round(this.font.width(hint) * sc);
+            int bx = right - sw - 8;
+            roundedFill(graphics, bx, y + 1, sw + 8, 10, ZtTheme.withAlpha(PANEL_BOTTOM, 0x86));
+            graphics.fill(bx, y + 1, bx + 1, y + 11, ZtTheme.withAlpha(ACCENT, 0x70));
+            PoseStack pose = graphics.pose();
+            pose.pushPose();
+            pose.translate(bx + 4f, y + 3f, 0);
+            pose.scale(sc, sc, 1f);
+            graphics.drawString(this.font, hint, 0, 0, TEXT_MUTED, false);
+            pose.popPose();
+        }
+    }
+
+    private void drawVignette(GuiGraphics graphics) {
+        graphics.fillGradient(0, 0, this.width, 40, ZtTheme.withAlpha(VIGNETTE, 0x82), 0x00000000);
+        graphics.fillGradient(0, this.height - 44, this.width, this.height, 0x00000000,
+                ZtTheme.withAlpha(VIGNETTE, 0x7A));
+    }
+
+    /** 顶部居中塔科夫式标题：9×9 齿轮准星徽记 + 精炼主标 + 武器名/弹头口径/槽位点阵副标。 */
+    private void drawModdingTitle(GuiGraphics graphics) {
+        String title = I18n.get("gui.z_tweaks.refit.modding_title");
+        Rect leftBtn = settingsRect();
+        int leftBound = leftBtn.x() + leftBtn.w() + 10;
+        int rightBound = this.width - layout().pad() - 4;
+        if (!popup.isEmpty() && popupUntil > System.currentTimeMillis()) {
+            rightBound = Math.min(rightBound, this.width - (this.font.width(popup) + 22));
+        }
+        float titleScale = 0.88f;
+        int scaledTitleW = Math.round(this.font.width(title) * titleScale);
+        int emblemGap = 12;
+        int blockW = emblemGap + scaledTitleW;
+        int cx = this.width / 2;
+        if (cx - blockW / 2 < leftBound) {
+            cx = leftBound + blockW / 2 + 4;
+        }
+        if (cx + blockW / 2 > rightBound) {
+            return;
+        }
+        int startX = cx - blockW / 2;
+        drawIconModdingEmblem(graphics, startX, 3, ACCENT);
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(startX + emblemGap, 4.2f, 0);
+        pose.scale(titleScale, titleScale, 1f);
+        graphics.drawString(this.font, title, 0, 0, TEXT, false);
+        pose.popPose();
+
+        // 两侧纤细水平战术翼线
+        int wingL = startX - 18;
+        int wingR = startX + blockW + 6;
+        int wingCol = ZtTheme.withAlpha(ACCENT, 0x6E);
+        if (wingL > leftBound) {
+            graphics.fill(wingL, 7, startX - 5, 8, wingCol);
+        }
+        if (wingR + 12 < rightBound) {
+            graphics.fill(wingR, 7, wingR + 13, 8, wingCol);
+        }
+
+        if (!headerGunName.isEmpty()) {
+            float subScale = 0.68f;
+            String gunPart = headerGunName;
+            String calPart = headerCaliber;
+            int pipBlockW = headerAllowedCount > 0 ? headerAllowedCount * 5 + 4 : 0;
+            int bulletBlockW = calPart.isEmpty() ? 0 : 10;
+            int maxTextW = Math.max(40, (int) ((rightBound - leftBound - pipBlockW - bulletBlockW - 12) / subScale));
+            String fullSub = calPart.isEmpty() ? gunPart : gunPart + "  ·  " + calPart;
+            String drawnSub = truncate(fullSub, maxTextW);
+            int subTextPx = Math.round(this.font.width(drawnSub) * subScale);
+            int totalSubW = subTextPx + (calPart.isEmpty() ? 0 : 7) + pipBlockW;
+            int sx = cx - totalSubW / 2;
+            int sy = 14;
+
+            if (!calPart.isEmpty()) {
+                drawIconBullet(graphics, sx, sy, ZtTheme.withAlpha(ACCENT, 0xCC));
+                sx += 7;
+            }
+            pose.pushPose();
+            pose.translate(sx, sy + 0.5f, 0);
+            pose.scale(subScale, subScale, 1f);
+            graphics.drawString(this.font, drawnSub, 0, 0, ACCENT_LIGHT, false);
+            pose.popPose();
+            sx += subTextPx + 5;
+
+            // 精致 3×3 槽位装配点阵（亮沙金=已装，暗框=空槽）
+            if (headerAllowedCount > 0 && sx + pipBlockW < rightBound) {
+                for (int p = 0; p < headerAllowedCount; p++) {
+                    int px = sx + p * 5;
+                    boolean filled = p < headerInstalledCount;
+                    graphics.fill(px, sy + 1, px + 3, sy + 4,
+                            filled ? OWNED_HIGHLIGHT : ZtTheme.withAlpha(TEXT_MUTED, 0x77));
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 塔科夫图三浮动挂点槽位 + 实时跟随引导线
+
+    private void rebuildCalloutNodes() {
+        calloutNodes.clear();
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        if (iGun == null) {
+            return;
+        }
+        RefitLayout snap = layout();
+        int boxSize = snap.slotSize();
+        int rightArea = Math.round(Mth.lerp(drawerAnimValue,
+                this.width - snap.pad() - 8, snap.list().x() - 10));
+        int leftArea = snap.pad() + STAT_HANDLE_W + 8;
+
+        long now = System.nanoTime();
+        float dt = lastCalloutFrameNs == 0L ? 0.016f
+                : Mth.clamp((now - lastCalloutFrameNs) / 1_000_000_000f, 0.001f, 0.06f);
+        lastCalloutFrameNs = now;
+        float smooth = ZtConfig.MOTION.get() == ZtConfig.Motion.OFF
+                ? 1f
+                : (1f - (float) Math.exp(-dt / 0.042f));
+
+        // 1. 收集支持的所有槽位与实时 3D 投影锚点
+        List<AttachmentType> topTypes = new ArrayList<>();
+        List<AttachmentType> bottomTypes = new ArrayList<>();
+        EnumMap<AttachmentType, AttachmentAnchors.ScreenPoint> anchors = new EnumMap<>(AttachmentType.class);
+
+        float gunMinY = this.height * 0.44f;
+        float gunMaxY = this.height * 0.56f;
+        boolean hasProjected = false;
+
+        for (AttachmentType t : TOP_CALLOUT_ORDER) {
+            if (iGun.allowAttachmentType(gun, t)) {
+                topTypes.add(t);
+                AttachmentAnchors.ScreenPoint pt = AttachmentAnchors.get(t, this.width, this.height);
+                anchors.put(t, pt);
+                if (pt.projected()) {
+                    gunMinY = hasProjected ? Math.min(gunMinY, pt.y()) : pt.y();
+                    gunMaxY = hasProjected ? Math.max(gunMaxY, pt.y()) : pt.y();
+                    hasProjected = true;
+                }
+            }
+        }
+        for (AttachmentType t : BOTTOM_CALLOUT_ORDER) {
+            if (iGun.allowAttachmentType(gun, t)) {
+                bottomTypes.add(t);
+                AttachmentAnchors.ScreenPoint pt = AttachmentAnchors.get(t, this.width, this.height);
+                anchors.put(t, pt);
+                if (pt.projected()) {
+                    gunMinY = hasProjected ? Math.min(gunMinY, pt.y()) : pt.y();
+                    gunMaxY = hasProjected ? Math.max(gunMaxY, pt.y()) : pt.y();
+                    hasProjected = true;
+                }
+            }
+        }
+        for (AttachmentType t : SLOT_TYPES) {
+            if (!anchors.containsKey(t) && iGun.allowAttachmentType(gun, t)) {
+                bottomTypes.add(t);
+                AttachmentAnchors.ScreenPoint pt = AttachmentAnchors.get(t, this.width, this.height);
+                anchors.put(t, pt);
+                if (pt.projected()) {
+                    gunMinY = hasProjected ? Math.min(gunMinY, pt.y()) : pt.y();
+                    gunMaxY = hasProjected ? Math.max(gunMaxY, pt.y()) : pt.y();
+                    hasProjected = true;
+                }
+            }
+        }
+
+        // 2. 转动视角与特写切镜时按真实 3D 投影 X 动态排序（防止引导线交叉打结），再做 1D 排斥解算保证方格不重叠！
+        boolean closeup = activeSlot != AttachmentType.NONE;
+        float viewLeft = 6f;
+        float viewRight = rightArea + 8f;
+        float viewTop = 22f;
+        float viewBottom = this.height - 10f;
+
+        topTypes.sort(Comparator.comparingDouble(t -> anchors.get(t).rawX()));
+        int minTopY = snap.compact() ? 30 : 36;
+        int maxTopY = Math.max(minTopY, Math.round(this.height * (closeup ? 0.44f : 0.38f)) - boxSize);
+        int baseTopY = Mth.clamp(Math.round(gunMinY) - boxSize - (closeup ? 22 : 26), minTopY, maxTopY);
+        int[] topWidths = calloutBoxWidths(topTypes, boxSize);
+        float[] topX = solveCalloutRowX(topTypes, topWidths, anchors, leftArea, rightArea);
+        for (int i = 0; i < topTypes.size(); i++) {
+            AttachmentType t = topTypes.get(i);
+            AttachmentAnchors.ScreenPoint pt = anchors.get(t);
+            boolean visible = pt.inside(viewLeft, viewTop, viewRight, viewBottom);
+            int archOffset = (!closeup && topTypes.size() >= 3 && (i == 0 || i == topTypes.size() - 1)) ? 7 : 0;
+            int followY = visible ? Math.round((pt.y() - gunMinY) * (t == activeSlot ? 0.35f : 0.16f)) : 0;
+            int safeAbove = visible ? Math.max(minTopY, Math.round(pt.y()) - boxSize - 16) : minTopY;
+            float targetY = visible
+                    ? Mth.clamp(baseTopY + followY + archOffset, minTopY, Math.min(maxTopY, safeAbove))
+                    : minTopY;
+            float[] pos = smoothCalloutPos(t, topX[i], targetY, smooth);
+            calloutNodes.add(new CalloutNode(t, SLOT_TYPES.indexOf(t) + 1,
+                    new Rect(Math.round(pos[0]), Math.round(pos[1]), topWidths[i], boxSize),
+                    pt.x(), pt.y(), pt.rawX(), pt.rawY(), true, visible || t == activeSlot, pt.projected()));
+        }
+
+        // 3. 底部槽位：同样跟随 3D 骨骼与特写镜头平滑调整，并自动避让左下属性面板和右侧抽屉
+        bottomTypes.sort(Comparator.comparingDouble(t -> anchors.get(t).rawX()));
+        int[] botWidths = calloutBoxWidths(bottomTypes, boxSize);
+        int totalBotW = 0;
+        for (int w : botWidths) {
+            totalBotW += w;
+        }
+        int statRight = Math.round(Mth.lerp(statAnimValue,
+                STAT_HANDLE_W + 10, snap.statPanel().x() + snap.statPanel().w() + STAT_HANDLE_W + 14));
+        int bottomLeft = Math.max(snap.pad() + STAT_HANDLE_W + 8,
+                Math.min(rightArea - totalBotW - 10, statRight));
+        int maxBotY = this.height - boxSize - (snap.compact() ? 10 : 15);
+        int minBotY = Math.min(maxBotY, Math.max(Math.round(this.height * (closeup ? 0.56f : 0.62f)), Math.round(gunMaxY) + 20));
+        float[] botX = solveCalloutRowX(bottomTypes, botWidths, anchors, bottomLeft, rightArea);
+        for (int i = 0; i < bottomTypes.size(); i++) {
+            AttachmentType t = bottomTypes.get(i);
+            AttachmentAnchors.ScreenPoint pt = anchors.get(t);
+            boolean visible = pt.inside(viewLeft, viewTop, viewRight, viewBottom);
+            int followY = visible ? Math.round((pt.y() - gunMaxY) * (t == activeSlot ? 0.30f : 0.14f)) : 0;
+            int safeBelow = visible ? Math.min(maxBotY, Math.max(minBotY, Math.round(pt.y()) + 18)) : maxBotY;
+            float targetY = visible
+                    ? Mth.clamp(minBotY + followY, safeBelow, maxBotY)
+                    : maxBotY;
+            float[] pos = smoothCalloutPos(t, botX[i], targetY, smooth);
+            calloutNodes.add(new CalloutNode(t, SLOT_TYPES.indexOf(t) + 1,
+                    new Rect(Math.round(pos[0]), Math.round(pos[1]), botWidths[i], boxSize),
+                    pt.x(), pt.y(), pt.rawX(), pt.rawY(), false, visible || t == activeSlot, pt.projected()));
+        }
+    }
+
+    /** 统一浮卡宽度（顶标与下方装备格严格等宽对齐，引导线精确落在卡片中心）。 */
+    private int[] calloutBoxWidths(List<AttachmentType> types, int minBoxSize) {
+        int[] widths = new int[types.size()];
+        float labelScale = 0.60f;
+        for (int i = 0; i < types.size(); i++) {
+            AttachmentType t = types.get(i);
+            int hotkey = SLOT_TYPES.indexOf(t) + 1;
+            int numW = Math.round(this.font.width(String.valueOf(hotkey)) * labelScale);
+            int nameW = Math.round(this.font.width(" " + slotName(t)) * labelScale);
+            widths[i] = Math.max(minBoxSize, 8 + numW + nameW + 5);
+        }
+        return widths;
+    }
+
+    /**
+     * 1D 弹簧排斥排版：让每个浮框尽量贴近其 3D 骨骼投影 X，同时通过多轮成对分离保证互不重叠、不越界。
+     */
+    private float[] solveCalloutRowX(List<AttachmentType> types, int[] widths,
+                                     EnumMap<AttachmentType, AttachmentAnchors.ScreenPoint> anchors,
+                                     int left, int right) {
+        int n = types.size();
+        float[] xs = new float[n];
+        if (n == 0) {
+            return xs;
+        }
+        float totalW = 0f;
+        for (int w : widths) {
+            totalW += w;
+        }
+        float avail = Math.max(0f, (right - left) - totalW);
+        float gapMin = n <= 1 ? 0f : Math.min(14f, Math.max(4f, avail / (n - 1)));
+        if (n > 1 && gapMin * (n - 1) > avail) {
+            gapMin = avail / (n - 1);
+        }
+        for (int i = 0; i < n; i++) {
+            AttachmentAnchors.ScreenPoint pt = anchors.get(types.get(i));
+            float maxX = Math.max(left, right - widths[i]);
+            xs[i] = Mth.clamp(pt.x() - widths[i] * 0.5f, left, maxX);
+        }
+        for (int iter = 0; iter < 8; iter++) {
+            for (int i = 0; i < n - 1; i++) {
+                float minNext = xs[i] + widths[i] + gapMin;
+                if (xs[i + 1] < minNext) {
+                    float push = (minNext - xs[i + 1]) * 0.5f;
+                    xs[i] -= push;
+                    xs[i + 1] += push;
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                float maxX = Math.max(left, right - widths[i]);
+                xs[i] = Mth.clamp(xs[i], left, maxX);
+            }
+        }
+        // 前后扫一遍确保靠边时绝对不重叠
+        for (int i = 1; i < n; i++) {
+            float minNext = xs[i - 1] + widths[i - 1] + gapMin;
+            if (xs[i] < minNext) {
+                xs[i] = Math.min(Math.max(left, right - widths[i]), minNext);
+            }
+        }
+        for (int i = n - 2; i >= 0; i--) {
+            float maxPrev = xs[i + 1] - widths[i] - gapMin;
+            if (xs[i] > maxPrev) {
+                xs[i] = Math.max(left, maxPrev);
+            }
+        }
+        return xs;
+    }
+
+    private float[] smoothCalloutPos(AttachmentType type, float targetX, float targetY, float alpha) {
+        float[] cur = smoothedBoxPos.get(type);
+        if (cur == null || alpha >= 0.99f) {
+            float[] fresh = new float[]{targetX, targetY};
+            smoothedBoxPos.put(type, fresh);
+            return fresh;
+        }
+        cur[0] = Mth.lerp(alpha, cur[0], targetX);
+        cur[1] = Mth.lerp(alpha, cur[1], targetY);
+        return cur;
+    }
+
+    /** 浮动槽位完整点击与悬停热区（包含主方格与上方 8px 等宽标题条）。 */
+    private Rect calloutHitRect(CalloutNode node) {
+        Rect box = node.box();
+        return new Rect(box.x(), box.y() - 8, box.w(), box.h() + 8);
+    }
+
+    private void drawTarkovCalloutSlots(GuiGraphics graphics, int mouseX, int mouseY) {
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        if (iGun == null) {
+            return;
+        }
+        AttachmentType current = activeSlot;
+        RefitLayout snap = layout();
+        int scissorRight = drawerAnimValue > 0.01f
+                ? Math.max(0, Math.round(Mth.lerp(drawerAnimValue, this.width, snap.list().x())))
+                : this.width;
+
+        // 第一遍：绘制所有挂点的无缝折线引导线与目标锚点；
+        // 用右侧抽屉左边界裁剪，特写镜下即使某非激活槽位落到抽屉后方也能自然延展并隐入抽屉，不会断线悬空或穿屏
+        graphics.enableScissor(0, 0, scissorRight, this.height);
+        for (CalloutNode node : calloutNodes) {
+            if (!node.anchorVisible() && !node.anchorProjected()) {
+                continue;
+            }
+            AttachmentType type = node.type();
+            Rect box = node.box();
+            boolean isCurrent = type == current;
+            boolean hovered = !dragging && !presetMenuOpen && calloutHitRect(node).contains(mouseX, mouseY);
+            float ax = node.anchorVisible() ? node.anchorX() : node.rawAnchorX();
+            float ay = node.anchorVisible() ? node.anchorY() : node.rawAnchorY();
+
+            int baseAlpha = node.anchorVisible() ? (isCurrent ? 0xF2 : (hovered ? 0xDC : 0xB4)) : 0x58;
+            int lineRgb = isCurrent ? ACCENT : (hovered ? TEXT : 0xE2E6E0);
+            int lineColor = ZtTheme.withAlpha(lineRgb, baseAlpha);
+            float thickness = isCurrent ? 1.55f : (hovered ? 1.4f : 1.25f);
+
+            float cardLeft = box.x();
+            float cardRight = box.x() + box.w();
+            float cardTop = box.y() - 8f;
+            float cardBot = box.y() + box.h();
+            float cardCx = cardLeft + box.w() * 0.5f;
+            float cardCy = (cardTop + cardBot) * 0.5f;
+
+            if (ay >= cardBot + 2f) {
+                if (Math.abs(ax - cardCx) < 1.5f) {
+                    drawLine(graphics, cardCx, cardBot, ax, ay, thickness, lineColor);
+                } else {
+                    float stem = Math.min(6f, (ay - cardBot) * 0.45f);
+                    drawLeaderPolyline(graphics, cardCx, cardBot, cardCx, cardBot + stem, ax, ay, thickness, lineColor);
+                }
+            } else if (ay <= cardTop - 2f) {
+                if (Math.abs(ax - cardCx) < 1.5f) {
+                    drawLine(graphics, cardCx, cardTop, ax, ay, thickness, lineColor);
+                } else {
+                    float stem = Math.min(6f, (cardTop - ay) * 0.45f);
+                    drawLeaderPolyline(graphics, cardCx, cardTop, cardCx, cardTop - stem, ax, ay, thickness, lineColor);
+                }
+            } else if (ax < cardLeft) {
+                float stem = Math.min(6f, (cardLeft - ax) * 0.45f);
+                drawLeaderPolyline(graphics, cardLeft, cardCy, cardLeft - stem, cardCy, ax, ay, thickness, lineColor);
+            } else if (ax > cardRight) {
+                float stem = Math.min(6f, (ax - cardRight) * 0.45f);
+                drawLeaderPolyline(graphics, cardRight, cardCy, cardRight + stem, cardCy, ax, ay, thickness, lineColor);
+            }
+
+            if (node.anchorVisible()) {
+                int dotColor = isCurrent ? ACCENT : (hovered ? TEXT : 0xF0EFECE4);
+                drawAnchorDot(graphics, Math.round(ax), Math.round(ay), dotColor, isCurrent || hovered);
+            }
+        }
+        graphics.disableScissor();
+
+        // 第二遍：极简高定塔科夫浮动槽位卡（等宽顶标 + 5×5 槽位剪影微标 + 内凹玻璃方格）
+        for (CalloutNode node : calloutNodes) {
+            AttachmentType type = node.type();
+            Rect box = node.box();
+            boolean isCurrent = type == current;
+            boolean hovered = !dragging && !presetMenuOpen && calloutHitRect(node).contains(mouseX, mouseY);
+            ItemStack installed = iGun.getAttachment(gun, type);
+            boolean hasMod = !installed.isEmpty();
+
+            String numTag = String.valueOf(node.hotkey());
+            String nameTag = slotName(type);
+            String adapterName = activeAdapterNames.get(type);
+            float labelScale = 0.60f;
+            int headerW = box.w();
+            int tagX = box.x();
+            int tagY = box.y() - 8;
+
+            // 克制投影 + 磨砂高斯毛玻璃底，确保在亮天/草地与枪身上仍具备高级层深
+            graphics.fill(box.x() + 1, tagY + 1, box.x() + headerW + 1, box.y() + box.h() + 1, 0x3C000000);
+            boolean frosted = blurActive();
+            if (frosted) {
+                blurBackdrop(graphics, box.x(), tagY, headerW, box.h() + 8);
+            }
+
+            // 8px 纤薄等宽顶标：5×5 槽位微图标 + 沙金热键 + 精炼槽位名
+            int headerTop = isCurrent ? ZtTheme.withAlpha(ACCENT, 0x48)
+                    : (hovered ? (frosted ? 0xB8222622 : 0xE2222622) : (frosted ? 0xA8131613 : 0xD8131613));
+            int headerBot = isCurrent ? ZtTheme.withAlpha(ACCENT, 0x22)
+                    : (hovered ? (frosted ? 0xB8141714 : 0xE2141714) : (frosted ? 0xA80B0D0B : 0xD80B0D0B));
+            graphics.fillGradient(tagX, tagY, tagX + headerW, tagY + 8, headerTop, headerBot);
+            int frameColor = isCurrent ? ACCENT : (hovered ? 0xCCFFFFFF : 0x90646962);
+            graphics.fill(tagX, tagY, tagX + headerW, tagY + 1, frameColor);
+            graphics.fill(tagX, tagY, tagX + 1, tagY + 8, frameColor);
+            graphics.fill(tagX + headerW - 1, tagY, tagX + headerW, tagY + 8, frameColor);
+
+            drawIconSlot(graphics, tagX + 2, tagY + 2, type,
+                    isCurrent ? TEXT : (hovered ? ACCENT_LIGHT : ZtTheme.withAlpha(ACCENT, 0xC8)));
+
+            PoseStack pose = graphics.pose();
+            pose.pushPose();
+            pose.translate(tagX + 9f, tagY + 2f, 0);
+            pose.scale(labelScale, labelScale, 1f);
+            graphics.drawString(this.font, numTag, 0, 0, isCurrent ? TEXT : ACCENT, false);
+            graphics.drawString(this.font, " " + nameTag, this.font.width(numTag), 0,
+                    isCurrent ? TEXT : (hovered ? TEXT : TEXT_DIM), false);
+            pose.popPose();
+
+            // 主方格：深曜石雾面毛玻璃 + 1px 内凹暗槽 + 发丝外框
+            int bodyTop = isCurrent ? ZtTheme.withAlpha(ACCENT, 0x2C)
+                    : (hovered ? (frosted ? 0xA6191D19 : 0xD4191D19) : (frosted ? 0x940B0D0B : 0xC60B0D0B));
+            int bodyBot = isCurrent ? ZtTheme.withAlpha(ACCENT, 0x16)
+                    : (hovered ? (frosted ? 0xAC0F120F : 0xD40F120F) : (frosted ? 0x9E070907 : 0xC6070907));
+            graphics.fillGradient(box.x(), box.y(), box.x() + box.w(), box.y() + box.h(), bodyTop, bodyBot);
+            graphics.fill(box.x() + 1, box.y() + 1, box.x() + box.w() - 1, box.y() + 2, 0x4C000000);
+            graphics.fill(box.x() + 1, box.y() + 1, box.x() + 2, box.y() + box.h() - 1, 0x3C000000);
+            roundedBorder(graphics, box.x(), box.y(), box.w(), box.h(), frameColor);
+
+            // 选中或悬停点亮 3px 精密短角标
+            if (isCurrent || hovered) {
+                int tick = isCurrent ? ACCENT : WHITE_OVERLAY;
+                int x0 = box.x(), y0 = box.y(), x1 = box.x() + box.w(), y1 = box.y() + box.h();
+                graphics.fill(x0, y0, x0 + 3, y0 + 1, tick);
+                graphics.fill(x0, y0, x0 + 1, y0 + 3, tick);
+                graphics.fill(x1 - 3, y0, x1, y0 + 1, tick);
+                graphics.fill(x1 - 1, y0, x1, y0 + 3, tick);
+                graphics.fill(x0, y1 - 1, x0 + 3, y1, tick);
+                graphics.fill(x0, y1 - 3, x0 + 1, y1, tick);
+                graphics.fill(x1 - 3, y1 - 1, x1, y1, tick);
+                graphics.fill(x1 - 1, y1 - 3, x1, y1, tick);
+            }
+
+            if (hasMod) {
+                int iconSize = box.h() - 6;
+                float itemScale = iconSize / 16f;
+                pose.pushPose();
+                pose.translate(box.x() + (box.w() - iconSize) * 0.5f, box.y() + 3f, 0);
+                pose.scale(itemScale, itemScale, 1f);
+                graphics.renderItem(installed, 0, 0);
+                pose.popPose();
+            } else {
+                int mx = box.x() + box.w() / 2;
+                int my = box.y() + box.h() / 2;
+                graphics.fill(mx - 3, my, mx + 4, my + 1, 0x16FFFFFF);
+                graphics.fill(mx, my - 3, mx + 1, my + 4, 0x16FFFFFF);
+                String emptyText = I18n.get("gui.z_tweaks.refit.slot.empty");
+                float emptyScale = 0.54f;
+                int ew = Math.round(this.font.width(emptyText) * emptyScale);
+                pose.pushPose();
+                pose.translate(box.x() + (box.w() - ew) * 0.5f, box.y() + (box.h() - 4.5f) * 0.5f, 0);
+                pose.scale(emptyScale, emptyScale, 1f);
+                graphics.drawString(this.font, emptyText, 0, 0, TEXT_MUTED, false);
+                pose.popPose();
+            }
+
+            // 左下角 2×2 状态微灯（绿=已装，沙金=选中，灰=空）；右下角 2×2 钢蓝灯（1.2.0 增高架）
+            int cornerColor = isCurrent ? ACCENT : (hasMod ? OWNED_HIGHLIGHT : 0x775C625C);
+            graphics.fill(box.x() + 2, box.y() + box.h() - 4, box.x() + 4, box.y() + box.h() - 2, cornerColor);
+            if (adapterName != null) {
+                graphics.fill(box.x() + box.w() - 4, box.y() + box.h() - 4,
+                        box.x() + box.w() - 2, box.y() + box.h() - 2, EXTERNAL_COLOR);
+            }
+
+            if (hovered) {
+                StringBuilder tip = new StringBuilder(slotName(type));
+                if (hasMod) {
+                    tip.append(" · ").append(nameOf(installed));
+                    tip.append("\n").append(I18n.get("gui.z_tweaks.refit.tip.right_click_unload"));
+                }
+                if (adapterName != null) {
+                    tip.append("\n").append(I18n.get("gui.z_tweaks.refit.adapter.title"))
+                            .append(": ").append(adapterName);
+                }
+                tooltip(Component.literal(tip.toString()), mouseX, mouseY);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 左下塔科夫条形属性面板（平滑横向收起，高度恒定）
+
+    private void drawStatPanel(GuiGraphics graphics, int mouseX, int mouseY) {
+        Rect actual = activeStatPanelRect();
+        int panelX = actual.x();
+        int panelY = actual.y();
+        int panelW = actual.w();
+        int actualH = actual.h();
+
+        // 1. 面板主体（平滑向左缩进屏幕左缘，收起过程自动裁剪于屏幕边界内）
+        if (statAnimValue > 0.01f) {
+            int clipRight = Math.max(0, panelX + panelW);
+            if (clipRight > 0) {
+                graphics.enableScissor(0, Math.max(0, panelY - 2), clipRight, Math.min(this.height, panelY + actualH + 2));
+                panel(graphics, panelX, panelY, panelW, actualH);
+                graphics.fill(panelX + 1, panelY + 1, panelX + 2, panelY + STAT_HEADER_H - 1, ACCENT);
+
+                // 15px 精简顶栏：开火模式微胶囊 + 子弹微标弹容 + 右对齐模式名
+                int hx = panelX + 5;
+                int hy = panelY + 2;
+                float hdrScale = 0.70f;
+                PoseStack pose = graphics.pose();
+                if (!headerFireMode.isEmpty()) {
+                    int fmW = Math.min(44, Math.round(this.font.width(headerFireMode) * hdrScale) + 8);
+                    fireModeButtonRect = new Rect(hx, hy, fmW, 10);
+                    boolean fmHover = !dragging && statAnimValue > 0.8f && fireModeButtonRect.contains(mouseX, mouseY);
+                    roundedFill(graphics, hx, hy, fmW, 10, fmHover ? BADGE_BG_ACTIVE : BADGE_BG);
+                    roundedBorder(graphics, hx, hy, fmW, 10, fmHover ? ACCENT : HAIRLINE);
+                    String fmText = truncate(headerFireMode, (int) ((fmW - 4) / hdrScale));
+                    int fmTw = Math.round(this.font.width(fmText) * hdrScale);
+                    pose.pushPose();
+                    pose.translate(hx + (fmW - fmTw) * 0.5f, hy + 2.4f, 0);
+                    pose.scale(hdrScale, hdrScale, 1f);
+                    graphics.drawString(this.font, fmText, 0, 0, fmHover ? ACCENT : TEXT, false);
+                    pose.popPose();
+                    if (fmHover) {
+                        tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.fire_mode.tip")), mouseX, mouseY);
+                    }
+                    hx += fmW + 5;
+                } else {
+                    fireModeButtonRect = new Rect(0, 0, 0, 0);
+                }
+                if (headerAmmoCapacity > 0) {
+                    drawIconBullet(graphics, hx, hy + 2, ZtTheme.withAlpha(ACCENT, 0xCC));
+                    pose.pushPose();
+                    pose.translate(hx + 7f, hy + 2.4f, 0);
+                    pose.scale(hdrScale, hdrScale, 1f);
+                    graphics.drawString(this.font, String.valueOf(headerAmmoCapacity), 0, 0, TEXT_DIM, false);
+                    pose.popPose();
+                }
+                String modeTag = I18n.get(previewingCandidate
+                        ? "gui.z_tweaks.refit.stats.compare"
+                        : "gui.z_tweaks.refit.stats.title");
+                int modeW = Math.round(this.font.width(modeTag) * hdrScale);
+                pose.pushPose();
+                pose.translate(panelX + panelW - modeW - 5, hy + 2.4f, 0);
+                pose.scale(hdrScale, hdrScale, 1f);
+                graphics.drawString(this.font, modeTag, 0, 0,
+                        previewingCandidate ? ACCENT : TEXT_MUTED, false);
+                pose.popPose();
+                graphics.fill(panelX + 3, panelY + STAT_HEADER_H - 1,
+                        panelX + panelW - 3, panelY + STAT_HEADER_H, HAIRLINE);
+
+                // 条形属性规格表（每行含 5×5 塔科夫语义微图标 + 0.66x 精致排版 + 3px 高光凹槽进度条）
+                int bodyTop = panelY + STAT_HEADER_H + 1;
+                int bodyH = actualH - STAT_HEADER_H - 4;
+                int visible = Math.max(1, bodyH / STAT_ROW_H);
+                int maxScroll = Math.max(0, statBars.size() - visible);
+                statScroll = Mth.clamp(statScroll, 0, maxScroll);
+
+                int innerW = panelW - 10;
+                int iconSlotW = 8;
+                int labelW = Math.round((innerW - iconSlotW) * 0.30f);
+                int valueW = Math.round((innerW - iconSlotW) * 0.34f);
+                int barW = Math.max(22, innerW - iconSlotW - labelW - valueW - 6);
+                int barX = panelX + 5 + iconSlotW + labelW + 3;
+                int valueRight = panelX + panelW - 5;
+
+                graphics.disableScissor();
+                graphics.enableScissor(Math.max(0, panelX + 2), bodyTop,
+                        Math.max(0, panelX + panelW - 2), bodyTop + visible * STAT_ROW_H);
+                float textScale = 0.66f;
+                for (int i = 0; i < visible && statScroll + i < statBars.size(); i++) {
+                    StatBarRow row = statBars.get(statScroll + i);
+                    int ry = bodyTop + i * STAT_ROW_H;
+
+                    int stripe = (i % 2 == 0) ? 0x10FFFFFF : 0x05FFFFFF;
+                    graphics.fill(panelX + 3, ry, panelX + panelW - 4, ry + STAT_ROW_H - 1, stripe);
+                    graphics.fill(panelX + 3, ry + STAT_ROW_H - 1, panelX + panelW - 4, ry + STAT_ROW_H, 0x14FFFFFF);
+
+                    if (previewingCandidate && row.changed()) {
+                        int tint = row.better() ? 0x203AD65A : 0x20E04B46;
+                        graphics.fill(panelX + 3, ry, panelX + panelW - 4, ry + STAT_ROW_H - 1, tint);
+                        graphics.fill(panelX + 3, ry + 1, panelX + 4, ry + STAT_ROW_H - 2,
+                                row.better() ? STAT_BAR_GOOD : STAT_BAR_BAD);
+                    }
+
+                    // 0) 5×5 塔科夫属性微图标
+                    int iconColor = (previewingCandidate && row.changed())
+                            ? (row.better() ? GOOD : BAD)
+                            : ((previewingCandidate && !row.changed()) ? TEXT_MUTED : ZtTheme.withAlpha(ACCENT, 0xB0));
+                    drawIconStat(graphics, panelX + 5, ry + 2, row.title(), iconColor);
+
+                    // 1) 属性名
+                    int labelColor = (previewingCandidate && !row.changed()) ? TEXT_MUTED : TEXT_DIM;
+                    pose.pushPose();
+                    pose.translate(panelX + 5 + iconSlotW, ry + 2.2f, 0);
+                    pose.scale(textScale, textScale, 1f);
+                    graphics.drawString(this.font, truncate(row.title(), (int) (labelW / textScale)),
+                            0, 0, labelColor, false);
+                    pose.popPose();
+
+                    // 2) 3px 精炼塔科夫进度条（暗凹槽 + 钢蓝填充 + 顶部 1px 微高光 + 红绿增量 + 三分微刻度）
+                    int barY = ry + 3;
+                    int barH = 3;
+                    graphics.fill(barX, barY, barX + barW, barY + barH, TRACK_BG);
+                    if (!previewingCandidate) {
+                        int basePx = (int) Math.round(row.basePct() * barW);
+                        int currPx = (int) Math.round(row.currentPct() * barW);
+                        int solidEnd = Math.min(basePx, currPx);
+                        if (solidEnd > 0) {
+                            graphics.fill(barX, barY, barX + solidEnd, barY + barH, STAT_BAR_BASE);
+                            graphics.fill(barX, barY, barX + solidEnd, barY + 1, 0x24FFFFFF);
+                        }
+                        if (Math.abs(row.currentMod()) > 1.0E-6) {
+                            boolean currGood = (row.currentMod() > 0) == row.positivelyBetter();
+                            int segColor = currGood ? STAT_BAR_GOOD : STAT_BAR_BAD;
+                            int segStart = Math.min(basePx, currPx);
+                            int segEnd = Math.max(basePx, currPx);
+                            if (segEnd - segStart < 2) {
+                                segEnd = Math.min(barW, segStart + 2);
+                            }
+                            graphics.fill(barX + segStart, barY, barX + segEnd, barY + barH, segColor);
+                        }
+                    } else {
+                        int currPx = (int) Math.round(row.currentPct() * barW);
+                        int nextPx = (int) Math.round(row.previewPct() * barW);
+                        int solidEnd = Math.min(currPx, nextPx);
+                        int baseColor = row.changed() ? STAT_BAR_BASE : ZtTheme.withAlpha(STAT_BAR_BASE, 0x80);
+                        if (solidEnd > 0) {
+                            graphics.fill(barX, barY, barX + solidEnd, barY + barH, baseColor);
+                        }
+                        if (row.changed()) {
+                            int segColor = row.better() ? STAT_BAR_GOOD : STAT_BAR_BAD;
+                            int segStart = Math.min(currPx, nextPx);
+                            int segEnd = Math.max(currPx, nextPx);
+                            if (segEnd - segStart < 2) {
+                                if (nextPx >= currPx) {
+                                    segEnd = Math.min(barW, segStart + 2);
+                                } else {
+                                    segStart = Math.max(0, segEnd - 2);
+                                }
+                            }
+                            graphics.fill(barX + segStart, barY, barX + segEnd, barY + barH, segColor);
+                        }
+                    }
+                    for (int q = 1; q <= 3; q++) {
+                        int qx = barX + (barW * q) / 4;
+                        graphics.fill(qx, barY, qx + 1, barY + barH, 0x26000000);
+                    }
+
+                    // 3) 右侧精密数值
+                    String valStr;
+                    int valColor;
+                    if (previewingCandidate && row.changed()) {
+                        valStr = row.previewValue() + " (" + row.deltaText() + ")";
+                        valColor = row.better() ? GOOD : BAD;
+                    } else if (!previewingCandidate && Math.abs(row.currentMod()) > 1.0E-6) {
+                        valStr = row.currentDisplay();
+                        valColor = ((row.currentMod() > 0) == row.positivelyBetter()) ? GOOD : BAD;
+                    } else {
+                        valStr = row.currentDisplay();
+                        valColor = previewingCandidate ? TEXT_MUTED : TEXT;
+                    }
+                    String fitVal = truncate(valStr, (int) (valueW / textScale));
+                    int drawnValW = Math.round(this.font.width(fitVal) * textScale);
+                    pose.pushPose();
+                    pose.translate(valueRight - drawnValW, ry + 2.2f, 0);
+                    pose.scale(textScale, textScale, 1f);
+                    graphics.drawString(this.font, fitVal, 0, 0, valColor, false);
+                    pose.popPose();
+                }
+                graphics.disableScissor();
+
+                if (maxScroll > 0 && panelX + panelW - 3 >= 0) {
+                    int trackX = panelX + panelW - 2;
+                    int trackH = visible * STAT_ROW_H - 2;
+                    graphics.fill(trackX, bodyTop, trackX + 1, bodyTop + trackH, TRACK_BG);
+                    int thumbH = Math.max(8, trackH * visible / statBars.size());
+                    int thumbY = bodyTop + Math.round((trackH - thumbH) * (statScroll / (float) maxScroll));
+                    graphics.fill(trackX, thumbY, trackX + 1, thumbY + thumbH, ACCENT_MARK);
+                }
+            }
+        } else {
+            fireModeButtonRect = new Rect(0, 0, 0, 0);
+        }
+
+        // 2. 与属性面板完全等高的 9px 精工金属拉手（像素级锐利三角箭头 + 微防滑刻纹）
+        Rect handle = statCollapseButtonRect();
+        boolean toggleHover = !dragging && handle.contains(mouseX, mouseY);
+        int hTop = toggleHover ? ZtTheme.withAlpha(ACCENT, 0x3C) : 0xE2161916;
+        int hBot = toggleHover ? ZtTheme.withAlpha(ACCENT, 0x1A) : 0xE20A0C0A;
+        graphics.fillGradient(handle.x(), handle.y(), handle.x() + handle.w(), handle.y() + handle.h(), hTop, hBot);
+        int hBorder = toggleHover ? ACCENT : HAIRLINE;
+        graphics.fill(handle.x(), handle.y(), handle.x() + handle.w(), handle.y() + 1, hBorder);
+        graphics.fill(handle.x(), handle.y() + handle.h() - 1, handle.x() + handle.w(), handle.y() + handle.h(), hBorder);
+        graphics.fill(handle.x() + handle.w() - 1, handle.y(), handle.x() + handle.w(), handle.y() + handle.h(), hBorder);
+        graphics.fill(handle.x(), handle.y() + 1, handle.x() + 1, handle.y() + handle.h() - 1,
+                statsCollapsed ? ZtTheme.withAlpha(ACCENT, toggleHover ? 0xEE : 0x88) : HAIRLINE);
+
+        int midY = handle.y() + handle.h() / 2;
+        drawIconArrow(graphics, handle.x() + 2, midY - 3, statsCollapsed,
+                toggleHover ? ACCENT : TEXT_DIM);
+        int gripColor = toggleHover ? ZtTheme.withAlpha(ACCENT, 0x99) : 0x48889088;
+        for (int g = 0; g < 3; g++) {
+            int gyUp = midY - 10 - g * 3;
+            int gyDn = midY + 9 + g * 3;
+            if (gyUp > handle.y() + 4) {
+                graphics.fill(handle.x() + 2, gyUp, handle.x() + handle.w() - 2, gyUp + 1, gripColor);
+            }
+            if (gyDn < handle.y() + handle.h() - 4) {
+                graphics.fill(handle.x() + 2, gyDn, handle.x() + handle.w() - 2, gyDn + 1, gripColor);
+            }
+        }
+        if (toggleHover) {
+            tooltip(Component.literal(I18n.get(statsCollapsed
+                    ? "gui.z_tweaks.refit.stats.expand"
+                    : "gui.z_tweaks.refit.stats.collapse")), mouseX, mouseY);
+        }
+    }
+
+    /** 当前动画帧的属性面板外框（收起/展开过程中上下高度与 Y 坐标恒定，仅 X 平滑滑动）。 */
+    private Rect activeStatPanelRect() {
+        RefitLayout snap = layout();
+        Rect box = snap.statPanel();
+        int contentRows = Math.max(1, statBars.size());
+        int idealH = STAT_HEADER_H + contentRows * STAT_ROW_H + 8;
+        int actualH = Math.min(box.h(), Math.max(54, idealH));
+        int panelY = box.y() + box.h() - actualH;
+        int panelX = Math.round(Mth.lerp(statAnimValue, -box.w(), box.x()));
+        return new Rect(panelX, panelY, box.w(), actualH);
+    }
+
+    /** 与属性面板完全等高的收起/展开拉手，收起后紧贴左屏幕边缘（x = 0）。 */
+    private Rect statCollapseButtonRect() {
+        Rect actual = activeStatPanelRect();
+        return new Rect(actual.x() + actual.w(), actual.y(), STAT_HANDLE_W, actual.h());
+    }
+
+    // ---------------------------------------------------------------- 右侧塔科夫配件抽屉（增高架 + 变体 + 候选 + 动作）
+
+    private boolean candidateListVisible() {
+        return activeSlot != AttachmentType.NONE;
+    }
+
+    /** 右侧抽屉在滑入/滑出动画中的水平位移（0 = 完全展开，>0 = 向右侧屏幕外滑出）。 */
+    private int drawerOffsetX() {
+        RefitLayout snap = layout();
+        return Math.round((1f - drawerAnimValue) * (snap.list().w() + snap.pad() + 8));
+    }
+
+    private Rect listRect() {
+        return layout().list();
+    }
+
+    private Rect searchRect() {
+        return layout().search();
+    }
+
+    private Rect sortRect() {
+        return layout().sortButton();
+    }
+
+    private Rect installRect() {
+        return layout().install();
+    }
+
+    private Rect unloadRect() {
+        return layout().unload();
+    }
+
+    private Rect animatedListRect() {
+        Rect r = listRect();
+        return new Rect(r.x() + drawerOffsetX(), r.y(), r.w(), r.h());
+    }
+
+    private Rect animatedSearchRect() {
+        Rect r = searchRect();
+        return new Rect(r.x() + drawerOffsetX(), r.y(), r.w(), r.h());
+    }
+
+    private Rect animatedSortRect() {
+        Rect r = sortRect();
+        return new Rect(r.x() + drawerOffsetX(), r.y(), r.w(), r.h());
+    }
+
+    private Rect animatedInstallRect() {
+        Rect r = installRect();
+        return new Rect(r.x() + drawerOffsetX(), r.y(), r.w(), r.h());
+    }
+
+    private Rect animatedUnloadRect() {
+        Rect r = unloadRect();
+        return new Rect(r.x() + drawerOffsetX(), r.y(), r.w(), r.h());
+    }
+
+    private Rect drawerCloseRect() {
+        Rect list = animatedListRect();
+        return new Rect(list.x() + list.w() - 15, list.y() + 3, 11, 10);
+    }
+
+    private int candidateRowsTop() {
+        return listRect().y() + layout().listHeader() + subPanelHeight;
+    }
+
+    private int candidateRowsBottom() {
+        return searchRect().y() - MINI_CARD_H - 4;
+    }
+
+    private int visibleRows() {
+        return Math.max(1, (candidateRowsBottom() - candidateRowsTop()) / layout().rowH());
+    }
+
+    private Rect rowRect(Rect list, int i) {
+        return new Rect(list.x() + 3, candidateRowsTop() + i * layout().rowH(),
+                list.w() - 6, layout().rowH() - 2);
+    }
+
+    private void drawCandidateDrawer(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        Rect list = animatedListRect();
+        int x = list.x();
+        int y = list.y();
+        int right = x + list.w();
+        LocalPlayer player = getMinecraft().player;
+        boolean creative = player != null && player.isCreative();
+        boolean liberate = liberateActive();
+
+        panel(graphics, x, y, list.w(), list.h());
+
+        // 1. 抽屉标题栏（含数量徽标与关闭按钮 ×）
+        ThemeChrome.TitleBar titleBar = chrome().titleBar();
+        boolean texturedTitle = titleBar.slice() != null;
+        int titleColor = ACCENT;
+        if (texturedTitle) {
+            ThemeChrome.NineSlice slice = titleBar.slice();
+            graphics.blitNineSliced(slice.texture(), x + 1, y + 1, list.w() - 2,
+                    layout().listHeader() - 1, slice.left(), slice.top(), slice.right(), slice.bottom(),
+                    slice.width(), slice.height(), slice.u(), slice.v());
+            titleColor = ZtUi.theme().onLightPanel() ? TEXT : ACCENT_LIGHT;
+        } else if (titleBar.style() == ThemeChrome.TitleStyle.BANNER) {
+            graphics.fillGradient(x + 1, y + 1, right - 1, y + layout().listHeader() - 1,
+                    ZtTheme.withAlpha(ACCENT, 0x38), ZtTheme.withAlpha(ACCENT, 0x10));
+            titleColor = ZtUi.theme().onLightPanel() ? TEXT : ACCENT_LIGHT;
+        }
+        AttachmentType shownSlot = drawerRenderSlot != AttachmentType.NONE ? drawerRenderSlot : activeSlot;
+        Rect closeBtn = drawerCloseRect();
+        boolean closeHover = !dragging && drawerAnimValue > 0.7f && closeBtn.contains(mouseX, mouseY);
+        roundedFill(graphics, closeBtn.x(), closeBtn.y(), closeBtn.w(), closeBtn.h(),
+                closeHover ? ZtTheme.withAlpha(BAD, 0x4A) : BADGE_BG);
+        roundedBorder(graphics, closeBtn.x(), closeBtn.y(), closeBtn.w(), closeBtn.h(),
+                closeHover ? BAD : HAIRLINE);
+        drawIconClose(graphics, closeBtn.x() + 3, closeBtn.y() + 2, closeHover ? TEXT : TEXT_DIM);
+
+        String count = String.valueOf(candidates.size());
+        float badgeScale = 0.74f;
+        int badgeW = Math.round(this.font.width(count) * badgeScale) + 7;
+        int badgeX = closeBtn.x() - 3 - badgeW;
+        drawIconSlot(graphics, x + 5, y + 5, shownSlot, ACCENT);
+        String title = slotName(shownSlot) + " · " + I18n.get("gui.z_tweaks.refit.candidates.title");
+        float titleScale = 0.80f;
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(x + 13f, y + 4.2f, 0);
+        pose.scale(titleScale, titleScale, 1f);
+        graphics.drawString(this.font, truncate(title, Math.max(20, (int) ((badgeX - (x + 13) - 4) / titleScale))),
+                0, 0, titleColor, false);
+        pose.popPose();
+
+        roundedFill(graphics, badgeX, y + 3, badgeW, 9, BADGE_BG);
+        roundedBorder(graphics, badgeX, y + 3, badgeW, 9, HAIRLINE);
+        pose.pushPose();
+        pose.translate(badgeX + (badgeW - this.font.width(count) * badgeScale) * 0.5f, y + 4.5f, 0);
+        pose.scale(badgeScale, badgeScale, 1f);
+        graphics.drawString(this.font, count, 0, 0, TEXT_DIM, false);
+        pose.popPose();
+        if (!texturedTitle) {
+            int ruleY = y + layout().listHeader() - 1;
+            graphics.fill(x + 4, ruleY, right - 4, ruleY + 1, HAIRLINE);
+            graphics.fill(x + 4, ruleY, Math.min(x + 24, right - 4), ruleY + 1, ZtTheme.withAlpha(ACCENT, 0xBB));
+        }
+
+        // 2. TACZ 1.2.0 瞄准镜增高架（Slot Adapters）& 变体（Variants）子栏
+        drawSlotSubOptions(graphics, mouseX, mouseY);
+
+        // 3. 候选配件列表（精致 17px 行高 + 0.78x 纤细字体 + 12px 居中微缩图标格）
+        int rowsTop = candidateRowsTop();
+        int rows = visibleRows();
+        int maxScroll = Math.max(0, candidates.size() - rows);
+        scroll = Mth.clamp(scroll, 0, maxScroll);
+        hoveredRow = -1;
+
+        if (candidates.isEmpty()) {
+            String key = !searchQuery.isBlank()
+                    ? "gui.z_tweaks.refit.candidates.no_match"
+                    : (whitelistEmpty(heldGunId())
+                    ? "gui.z_tweaks.refit.blocked.slot"
+                    : "gui.z_tweaks.refit.candidates.empty");
+            pose.pushPose();
+            pose.translate(x + 6f, rowsTop + 5f, 0);
+            pose.scale(0.76f, 0.76f, 1f);
+            graphics.drawString(this.font, I18n.get(key), 0, 0, TEXT_MUTED, false);
+            pose.popPose();
+        }
+
+        int clipL = Math.min(this.width, Math.max(0, x + 1));
+        int clipR = Math.min(this.width, Math.max(clipL, right - 1));
+        graphics.enableScissor(clipL, rowsTop, clipR, rowsTop + rows * layout().rowH());
+        float nameScale = 0.78f;
+        float pillScale = 0.66f;
+        for (int i = 0; i < rows && scroll + i < candidates.size(); i++) {
+            int index = scroll + i;
+            Rect row = rowRect(list, i);
+            boolean isSelected = index == selected;
+            boolean hovered = !dragging && drawerAnimValue > 0.6f && row.contains(mouseX, mouseY);
+            if (hovered) {
+                hoveredRow = index;
+            }
+            Candidate entry = candidates.get(index);
+            boolean owned = entry.invSlot() >= 0;
+            boolean fromExternal = !owned && entry.external() != null;
+            boolean canInstall = canInstallCandidate(entry, creative, liberate);
+
+            if (index == cachedFirstCreative || index == cachedFirstBlocked) {
+                graphics.fill(row.x() + 2, row.y() - 2, row.x() + row.w() - 2, row.y() - 1,
+                        index == cachedFirstBlocked ? DIVIDER : DIVIDER_SOFT);
+            }
+
+            if (isSelected) {
+                switch (chrome().selection().style()) {
+                    case FILL -> roundedFill(graphics, row.x(), row.y(), row.w(), row.h(),
+                            ZtTheme.withAlpha(ACCENT, 0x48));
+                    case GLOW -> {
+                        roundedFill(graphics, row.x(), row.y(), row.w(), row.h(),
+                                ZtTheme.withAlpha(ACCENT, 0x26));
+                        roundedBorder(graphics, row.x(), row.y(), row.w(), row.h(), ACCENT);
+                    }
+                    default -> roundedFillGradient(graphics, row.x(), row.y(), row.w(), row.h(),
+                            ACCENT_SOFT, ZtTheme.withAlpha(ACCENT, 0x12));
+                }
+            } else if (hovered) {
+                roundedFill(graphics, row.x(), row.y(), row.w(), row.h(), HOVER_OVERLAY);
+            } else if (owned && entry.allow() == AllowState.OK) {
+                roundedFill(graphics, row.x(), row.y(), row.w(), row.h(), OWNED_ROW_TINT);
+            }
+
+            if (isSelected) {
+                graphics.fill(row.x(), row.y() + 1, row.x() + 2, row.y() + row.h() - 1, ACCENT);
+            } else if (owned && entry.allow() == AllowState.OK) {
+                graphics.fill(row.x(), row.y() + 1, row.x() + 2, row.y() + row.h() - 1, OWNED_HIGHLIGHT);
+            } else if (fromExternal && entry.allow() == AllowState.OK) {
+                graphics.fill(row.x(), row.y() + 1, row.x() + 2, row.y() + row.h() - 1, EXTERNAL_COLOR);
+            } else if (hovered) {
+                graphics.fill(row.x(), row.y() + 1, row.x() + 2, row.y() + row.h() - 1, WHITE_OVERLAY);
+            }
+
+            // 14×14 精工内凹图标格（内置 12×12 居中物品）
+            int cellSize = Math.min(14, row.h());
+            int cellX = row.x() + 4;
+            int cellY = row.y() + Math.max(0, (row.h() - cellSize) / 2);
+            int iconBorder = entry.equipped() ? ACCENT
+                    : (owned && entry.allow() == AllowState.OK ? OWNED_HIGHLIGHT
+                    : (fromExternal ? EXTERNAL_COLOR
+                    : (isSelected ? ZtTheme.withAlpha(ACCENT, 0x99) : ZtTheme.withAlpha(HAIRLINE, 0x70))));
+            roundedFill(graphics, cellX, cellY, cellSize, cellSize, SLOT_BG);
+            roundedBorder(graphics, cellX, cellY, cellSize, cellSize, iconBorder);
+            pose.pushPose();
+            pose.translate(cellX + 1f, cellY + 1f, 0);
+            float iScale = (cellSize - 2) / 16f;
+            pose.scale(iScale, iScale, 1f);
+            graphics.renderItem(entry.stack(), 0, 0);
+            pose.popPose();
+            if (!canInstall) {
+                graphics.fill(cellX + 1, cellY + 1, cellX + cellSize - 1, cellY + cellSize - 1, ICON_DIM);
+            }
+
+            String badgeText = null;
+            int badgeColor = TEXT_MUTED;
+            boolean pill = true;
+            String blockedKey = blockedKey(entry.allow());
+            if (blockedKey != null) {
+                badgeText = I18n.get(blockedKey);
+                badgeColor = BLOCKED;
+                pill = false;
+            } else if (entry.locked()) {
+                badgeText = I18n.get("gui.z_tweaks.refit.badge.locked");
+                badgeColor = BLOCKED;
+            } else if (entry.equipped()) {
+                badgeText = I18n.get("gui.z_tweaks.refit.badge.equipped");
+                badgeColor = ACCENT;
+            } else if (owned) {
+                badgeText = I18n.get("gui.z_tweaks.refit.badge.owned");
+                badgeColor = OWNED_HIGHLIGHT;
+            } else if (fromExternal) {
+                badgeText = I18n.get("gui.z_tweaks.refit.badge.external");
+                badgeColor = EXTERNAL_COLOR;
+            } else if (entry.virtualOem()) {
+                badgeText = I18n.get("gui.z_tweaks.refit.badge.oem");
+                badgeColor = OEM_COLOR;
+            } else if (creative && !liberate) {
+                badgeText = I18n.get("gui.z_tweaks.refit.badge.creative");
+                badgeColor = TEXT_DIM;
+            }
+
+            int badgeWidth = badgeText == null ? 0 : Math.round(this.font.width(badgeText) * pillScale) + (pill ? 8 : 4);
+            int nameColor = !canInstall ? TEXT_MUTED
+                    : (entry.equipped() ? ACCENT_LIGHT : (owned || isSelected ? TEXT : TEXT_DIM));
+            int nameMaxW = Math.max(12, (int) ((row.w() - 24 - badgeWidth) / nameScale));
+            pose.pushPose();
+            pose.translate(row.x() + 21f, row.y() + Math.max(1.5f, (row.h() - 7f) * 0.5f), 0);
+            pose.scale(nameScale, nameScale, 1f);
+            graphics.drawString(this.font, truncate(entry.name(), nameMaxW), 0, 0, nameColor, false);
+            pose.popPose();
+
+            if (badgeText != null) {
+                int bw = Math.round(this.font.width(badgeText) * pillScale) + (pill ? 6 : 2);
+                int bx = row.x() + row.w() - 3 - bw;
+                int by = row.y() + Math.max(1, (row.h() - 8) / 2);
+                if (pill) {
+                    roundedFill(graphics, bx, by, bw, 8, BADGE_BG);
+                    roundedBorder(graphics, bx, by, bw, 8, ZtTheme.withAlpha(badgeColor, 0x80));
+                }
+                pose.pushPose();
+                pose.translate(bx + (pill ? 3f : 1f), by + 1.8f, 0);
+                pose.scale(pillScale, pillScale, 1f);
+                graphics.drawString(this.font, badgeText, 0, 0, badgeColor, false);
+                pose.popPose();
+            }
+            if (hovered) {
+                tooltip(Component.literal(entry.name()), mouseX, mouseY);
+            }
+        }
+        graphics.disableScissor();
+
+        if (maxScroll > 0) {
+            int trackX = right - 2;
+            int trackH = rows * layout().rowH() - 2;
+            graphics.fill(trackX, rowsTop + 1, trackX + 1, rowsTop + 1 + trackH, TRACK_BG);
+            int thumbH = Math.max(8, trackH * rows / candidates.size());
+            int thumbY = rowsTop + 1 + Math.round((trackH - thumbH) * (scroll / (float) maxScroll));
+            graphics.fill(trackX, thumbY, trackX + 1, thumbY + thumbH, ACCENT_MARK);
+        }
+
+        // 4. 紧凑悬停配件信息卡
+        drawMiniAttachmentCard(graphics);
+
+        // 5. 主题化搜索框（带 5×5 放大镜微标）+ 排序按钮
+        if (searchBox != null && searchBox.visible) {
+            Rect sr = animatedSearchRect();
+            inputBoxFrame(graphics, sr, searchBox.isFocused());
+            drawIconSearch(graphics, sr.x() + 4, sr.y() + 3, searchBox.isFocused() ? ACCENT : TEXT_MUTED);
+            searchBox.render(graphics, mouseX, mouseY, partialTick);
+        }
+        drawSortButton(graphics, mouseX, mouseY);
+
+        // 6. 底部安装 / 卸下按钮（精致扁平塔科夫风 + 5×5 对勾 / 弹出微标）
+        Candidate sel = selectedCandidate();
+        boolean installEnabled = sel != null && sel.allow() == AllowState.OK
+                && canInstallCandidate(sel, creative, liberate);
+        boolean unloadEnabled = canUnload();
+        Rect instR = animatedInstallRect();
+        Rect unldR = animatedUnloadRect();
+        boolean instHover = !dragging && drawerAnimValue > 0.7f && instR.contains(mouseX, mouseY);
+        boolean unldHover = !dragging && drawerAnimValue > 0.7f && unldR.contains(mouseX, mouseY);
+        drawActionButton(graphics, instR, I18n.get("gui.z_tweaks.refit.install"), true, instHover, installEnabled);
+        drawActionButton(graphics, unldR, I18n.get("gui.z_tweaks.refit.unload"), false, unldHover, unloadEnabled);
+        if (instHover && !installEnabled) {
+            String blocked = sel == null ? null : blockedKey(sel.allow());
+            String reason = blocked != null ? blocked
+                    : (sel != null && sel.locked() ? "gui.z_tweaks.refit.msg.locked"
+                    : "gui.z_tweaks.refit.msg.not_owned");
+            tooltip(Component.literal(I18n.get(reason)), mouseX, mouseY);
+        }
+        if (unldHover && !unloadEnabled) {
+            tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.msg.nothing_to_unload")), mouseX, mouseY);
+        }
+
+        if (sortMenuOpen && drawerAnimValue > 0.7f) {
+            drawSortMenu(graphics, mouseX, mouseY);
+        }
+    }
+
+    /** 精致扁平塔科夫动作按钮（带 5×5 对勾或弹出图标 + 顶部 1px 语义微光）。 */
+    private void drawActionButton(GuiGraphics graphics, Rect rect, String label,
+                                  boolean install, boolean hovered, boolean enabled) {
+        int semantic = install ? OWNED_HIGHLIGHT : BAD;
+        int bg = !enabled ? ZtTheme.withAlpha(PANEL_BOTTOM, 0x99)
+                : (hovered ? ZtTheme.withAlpha(semantic, 0x36) : ZtTheme.withAlpha(semantic, 0x1A));
+        int border = !enabled ? ZtTheme.withAlpha(HAIRLINE, 0x55)
+                : (hovered ? semantic : ZtTheme.withAlpha(semantic, 0x88));
+        int fg = !enabled ? TEXT_MUTED : (hovered ? TEXT : (install ? OWNED_HIGHLIGHT : BAD));
+        roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(), bg);
+        roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(), border);
+        float sc = 0.78f;
+        int textW = Math.round(this.font.width(label) * sc);
+        int contentW = 8 + textW;
+        int sx = rect.x() + (rect.w() - contentW) / 2;
+        if (install) {
+            drawIconCheck(graphics, sx, rect.y() + 4, fg);
+        } else {
+            drawIconEject(graphics, sx, rect.y() + 4, fg);
+        }
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(sx + 8f, rect.y() + 3.4f, 0);
+        pose.scale(sc, sc, 1f);
+        graphics.drawString(this.font, label, 0, 0, fg, false);
+        pose.popPose();
+    }
+
+    /** 绘制 TACZ 1.2.0 增高架（Slot Adapters）与配件变体（Variants）胶囊条。 */
+    private void drawSlotSubOptions(GuiGraphics graphics, int mouseX, int mouseY) {
+        if (subPanelHeight <= 0) {
+            return;
+        }
+        int dx = drawerOffsetX();
+        Rect list = animatedListRect();
+        int top = list.y() + layout().listHeader();
+        int bottom = top + subPanelHeight;
+        graphics.fill(list.x() + 2, top, list.x() + list.w() - 2, bottom - 1,
+                ZtTheme.withAlpha(PANEL_BOTTOM, 0x99));
+        graphics.fill(list.x() + 4, bottom - 1, list.x() + list.w() - 4, bottom, HAIRLINE);
+
+        if (!adapterOptions.isEmpty() && !adapterHits.isEmpty()) {
+            String label = I18n.get("gui.z_tweaks.refit.adapter.title");
+            graphics.drawString(this.font, label, list.x() + 5, adapterHits.get(0).rect().y() + 1,
+                    ACCENT_LIGHT, false);
+            for (PillHit hit : adapterHits) {
+                Tacz120Compat.AdapterOption opt = adapterOptions.get(hit.index());
+                Rect baseR = hit.rect();
+                Rect r = new Rect(baseR.x() + dx, baseR.y(), baseR.w(), baseR.h());
+                boolean hover = !dragging && drawerAnimValue > 0.7f && r.contains(mouseX, mouseY);
+                if (hover && opt.enabled()) {
+                    hoveredAdapter = opt;
+                }
+                int bg = !opt.enabled() ? ZtTheme.withAlpha(PANEL_BOTTOM, 0x70)
+                        : (opt.selected() ? ZtTheme.withAlpha(ACCENT, 0x42)
+                        : (hover ? HOVER_OVERLAY : BADGE_BG));
+                int border = !opt.enabled() ? ZtTheme.withAlpha(HAIRLINE, 0x44)
+                        : (opt.selected() ? ACCENT : (hover ? WHITE_OVERLAY : HAIRLINE));
+                int fg = !opt.enabled() ? TEXT_MUTED : (opt.selected() ? TEXT : (hover ? TEXT : TEXT_DIM));
+                roundedFill(graphics, r.x(), r.y(), r.w(), r.h(), bg);
+                roundedBorder(graphics, r.x(), r.y(), r.w(), r.h(), border);
+                graphics.drawCenteredString(this.font, hit.label(), r.x() + r.w() / 2, r.y() + 1, fg);
+                if (hover && !opt.enabled() && opt.disabledReason() != null) {
+                    tooltip(Component.literal(opt.disabledReason()), mouseX, mouseY);
+                }
+            }
+        }
+
+        if (!variantOptions.isEmpty() && !variantHits.isEmpty()) {
+            String label = I18n.get("gui.z_tweaks.refit.variant.title");
+            graphics.drawString(this.font, label, list.x() + 5, variantHits.get(0).rect().y() + 1,
+                    ACCENT_LIGHT, false);
+            for (PillHit hit : variantHits) {
+                Tacz120Compat.VariantOption opt = variantOptions.get(hit.index());
+                Rect baseR = hit.rect();
+                Rect r = new Rect(baseR.x() + dx, baseR.y(), baseR.w(), baseR.h());
+                boolean hover = !dragging && drawerAnimValue > 0.7f && r.contains(mouseX, mouseY);
+                if (hover) {
+                    hoveredVariant = opt;
+                }
+                int bg = opt.selected() ? ZtTheme.withAlpha(ACCENT, 0x42)
+                        : (hover ? HOVER_OVERLAY : BADGE_BG);
+                int border = opt.selected() ? ACCENT : (hover ? WHITE_OVERLAY : HAIRLINE);
+                int fg = opt.selected() ? TEXT : (hover ? TEXT : TEXT_DIM);
+                roundedFill(graphics, r.x(), r.y(), r.w(), r.h(), bg);
+                roundedBorder(graphics, r.x(), r.y(), r.w(), r.h(), border);
+                graphics.drawCenteredString(this.font, hit.label(), r.x() + r.w() / 2, r.y() + 1, fg);
+            }
+        }
+    }
+
+    /** 抽屉底部精致悬停配件信息卡：18×18 图标格 + 0.76x 名称 + 0.66x 精简 Pros/Cons。 */
+    private void drawMiniAttachmentCard(GuiGraphics graphics) {
+        Rect list = animatedListRect();
+        int cardY = searchRect().y() - MINI_CARD_H - 2;
+        int cardX = list.x() + 4;
+        int cardW = list.w() - 8;
+        roundedFill(graphics, cardX, cardY, cardW, MINI_CARD_H, ZtTheme.withAlpha(PANEL_BOTTOM, 0xB8));
+        roundedBorder(graphics, cardX, cardY, cardW, MINI_CARD_H, HAIRLINE);
+
+        Candidate entry = previewCandidate();
+        if (entry == null) {
+            return;
+        }
+        itemCell(graphics, cardX + 3, cardY + 5, 18, entry.allow() == AllowState.OK && !entry.locked(),
+                false, entry.allow() != AllowState.OK || entry.locked());
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(cardX + 4f, cardY + 6f, 0);
+        pose.scale(0.95f, 0.95f, 1f);
+        graphics.renderItem(entry.stack(), 0, 0);
+        pose.popPose();
+
+        int textX = cardX + 25;
+        int textW = cardW - 29;
+        float titleSc = 0.76f;
+        float sc = 0.66f;
+        String key = entry.name() + "|" + entry.allow() + "|" + entry.locked()
+                + "|" + pros.size() + "|" + cons.size();
+        if (!key.equals(miniCardKey) || textW != cachedMiniWidth) {
+            miniCardKey = key;
+            cachedMiniWidth = textW;
+            cachedMiniDesc.clear();
+            List<String> desc = describe(entry.stack());
+            if (!desc.isEmpty()) {
+                cachedMiniDesc.addAll(this.font.split(Component.literal(desc.get(0)),
+                        Math.max(24, (int) (textW / sc))));
+            }
+        }
+
+        pose.pushPose();
+        pose.translate(textX, cardY + 3f, 0);
+        pose.scale(titleSc, titleSc, 1f);
+        graphics.drawString(this.font, truncate(entry.name(), (int) (textW / titleSc)), 0, 0,
+                entry.allow() == AllowState.OK ? ACCENT_LIGHT : BLOCKED, false);
+        pose.popPose();
+
+        int scaledMaxW = Math.max(24, (int) (textW / sc));
+        String blocked = blockedKey(entry.allow());
+        if (blocked != null) {
+            pose.pushPose();
+            pose.translate(textX, cardY + 12.5f, 0);
+            pose.scale(sc, sc, 1f);
+            graphics.drawString(this.font, truncate(I18n.get(blocked), scaledMaxW), 0, 0, BLOCKED, false);
+            pose.popPose();
+        } else if (!pros.isEmpty() || !cons.isEmpty()) {
+            int ly = cardY + 12;
+            if (!pros.isEmpty()) {
+                String line = "+ " + String.join("  + ", pros.subList(0, Math.min(2, pros.size())));
+                pose.pushPose();
+                pose.translate(textX, ly, 0);
+                pose.scale(sc, sc, 1f);
+                graphics.drawString(this.font, truncate(line, scaledMaxW), 0, 0, GOOD, false);
+                pose.popPose();
+                ly += 8;
+            }
+            if (!cons.isEmpty() && ly < cardY + MINI_CARD_H - 5) {
+                String line = "- " + String.join("  - ", cons.subList(0, Math.min(2, cons.size())));
+                pose.pushPose();
+                pose.translate(textX, ly, 0);
+                pose.scale(sc, sc, 1f);
+                graphics.drawString(this.font, truncate(line, scaledMaxW), 0, 0, BAD, false);
+                pose.popPose();
+            }
+        } else if (!cachedMiniDesc.isEmpty()) {
+            pose.pushPose();
+            pose.translate(textX, cardY + 12.5f, 0);
+            pose.scale(sc, sc, 1f);
+            for (int i = 0; i < Math.min(2, cachedMiniDesc.size()); i++) {
+                graphics.drawString(this.font, cachedMiniDesc.get(i), 0, i * 9, TEXT_DIM, false);
+            }
+            pose.popPose();
+        }
+    }
+
+    /** 同步 3D 虚拟装配预览：优先预设管理器悬停整套预览，其次增高架 / 变体，最后候选配件。 */
+    private void syncPreview() {
+        if (presetMenuOpen && hoveredPresetIndex >= 0 && hoveredPresetIndex < presetViews.size()) {
+            PresetStore.Preset hovered = presetViews.get(hoveredPresetIndex).preset();
+            VirtualAssembly.setPresetPreview(hovered.name, hovered.attachments);
+            return;
+        }
+        if (pendingImport != null) {
+            VirtualAssembly.setPresetPreview(pendingImport.name, pendingImport.attachments);
+            return;
+        }
+        AttachmentType type = activeSlot;
+        if (type == AttachmentType.NONE) {
+            VirtualAssembly.clear();
+            return;
+        }
+        if (hoveredAdapter != null && hoveredAdapter.enabled()) {
+            VirtualAssembly.setAdapterPreview(type, hoveredAdapter.id());
+            return;
+        }
+        if (hoveredVariant != null) {
+            VirtualAssembly.setVariantPreview(type, hoveredVariant.id());
+            return;
+        }
+        if (hoveredRow >= 0 && hoveredRow < candidates.size()
+                && candidates.get(hoveredRow).allow() == AllowState.OK) {
+            VirtualAssembly.setPreview(type, candidates.get(hoveredRow).stack());
+            return;
+        }
+        VirtualAssembly.clear();
+    }
+
+    // ---------------------------------------------------------------- 排序 / 预设 / 主题按钮与弹层
+
+    private void drawSortButton(GuiGraphics graphics, int mouseX, int mouseY) {
+        Rect rect = animatedSortRect();
+        boolean hovered = !dragging && drawerAnimValue > 0.7f && rect.contains(mouseX, mouseY);
+        boolean active = hovered || sortMenuOpen;
+        roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(), active ? BADGE_BG_ACTIVE : BADGE_BG);
+        roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(), active ? ACCENT : HAIRLINE);
+        drawIconSort(graphics, rect.x() + 3, rect.y() + 3, active ? ACCENT : TEXT_MUTED);
+        float sc = 0.72f;
+        String text = truncate(sortLabel(), Math.max(12, (int) ((rect.w() - 12) / sc)));
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(rect.x() + 10f, rect.y() + 3.2f, 0);
+        pose.scale(sc, sc, 1f);
+        graphics.drawString(this.font, text, 0, 0, active ? TEXT : TEXT_DIM, false);
+        pose.popPose();
+        if (hovered) {
+            tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.sort.tooltip")), mouseX, mouseY);
+        }
+    }
+
+    private String sortLabel() {
+        if (sortKey.isName() || sortKey.isMod()) {
+            String field = sortKey.isName() ? "name" : "mod";
+            return I18n.get("gui.z_tweaks.refit.sort." + field + (sortBestFirst ? ".asc" : ".desc"));
+        }
+        StatCatalog.StatDef stat = sortKey.stat();
+        String name = stat == null ? "" : I18n.get(stat.langKey());
+        return I18n.get("gui.z_tweaks.refit.sort.stat", name,
+                I18n.get("gui.z_tweaks.refit.sort." + (sortBestFirst ? "best" : "worst")));
+    }
+
+    private String sortMenuLabel(SortKey key) {
+        if (key.isName()) {
+            return I18n.get("gui.z_tweaks.refit.sort.key.name");
+        }
+        if (key.isMod()) {
+            return I18n.get("gui.z_tweaks.refit.sort.key.mod");
+        }
+        if (key.code() == MENU_DIR) {
+            return I18n.get("gui.z_tweaks.refit.sort.dir",
+                    I18n.get("gui.z_tweaks.refit.sort." + (sortBestFirst ? "best" : "worst")));
+        }
+        if (key.code() == MENU_FILTER) {
+            return I18n.get("gui.z_tweaks.refit.sort.filter",
+                    I18n.get("gui.z_tweaks.refit.sort.filter." + (onlyImproving ? "on" : "off")));
+        }
+        StatCatalog.StatDef stat = key.stat();
+        return stat == null ? "" : I18n.get(stat.langKey());
+    }
+
+    private boolean isSortKeyActive(SortKey key) {
+        return key.isOption() && key.equals(sortKey);
+    }
+
+    private boolean filterAvailable() {
+        return sortKey.stat() != null;
+    }
+
+    private int sortMenuContentHeight() {
+        RefitLayout snapshot = layout();
+        int height = MENU_PAD * 2;
+        for (SortKey key : SORT_MENU_ROWS) {
+            height += key.code() == MENU_SEP ? snapshot.menuSepH() : snapshot.menuRowH();
+        }
+        return height;
+    }
+
+    private Rect sortMenuRect() {
+        Rect list = animatedListRect();
+        RefitLayout snapshot = layout();
+        int top = Math.max(4, list.y() + snapshot.listHeader());
+        int bottom = animatedSearchRect().y() - 2;
+        int height = Math.max(snapshot.menuRowH() * 2 + MENU_PAD * 2,
+                Math.min(sortMenuContentHeight(), bottom - top));
+        Rect sort = animatedSortRect();
+        int x = Math.min(sort.x() + sort.w() - MENU_W, this.width - MENU_W - 2);
+        return new Rect(Math.max(2, x), Math.max(2, bottom - height), MENU_W, height);
+    }
+
+    private int sortMenuMaxScroll() {
+        return Math.max(0, sortMenuContentHeight() - sortMenuRect().h());
+    }
+
+    private SortKey sortMenuKeyAt(double mouseX, double mouseY) {
+        Rect menu = sortMenuRect();
+        if (!menu.contains(mouseX, mouseY)) {
+            return SortKey.of(MENU_NONE);
+        }
+        int contentY = (int) (mouseY - menu.y()) + sortMenuScroll;
+        int y = MENU_PAD;
+        for (SortKey key : SORT_MENU_ROWS) {
+            int height = key.code() == MENU_SEP ? layout().menuSepH() : layout().menuRowH();
+            if (contentY >= y && contentY < y + height) {
+                return key.code() == MENU_SEP ? SortKey.of(MENU_NONE) : key;
+            }
+            y += height;
+        }
+        return SortKey.of(MENU_NONE);
+    }
+
+    private void clickSortMenu(SortKey key) {
+        if (key.code() == MENU_DIR) {
+            sortBestFirst = !sortBestFirst;
+            invalidateCandidates();
+        } else if (key.code() == MENU_FILTER) {
+            if (filterAvailable()) {
+                onlyImproving = !onlyImproving;
+                invalidateCandidates();
+            }
+        } else {
+            sortKey = key;
+            invalidateCandidates();
+        }
+    }
+
+    private void drawSortMenu(GuiGraphics graphics, int mouseX, int mouseY) {
+        Rect menu = sortMenuRect();
+        sortMenuScroll = Mth.clamp(sortMenuScroll, 0, sortMenuMaxScroll());
+        popup(graphics, menu.x(), menu.y(), menu.w(), menu.h());
+        graphics.enableScissor(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + menu.h() - 1);
+        boolean inside = menu.contains(mouseX, mouseY);
+        int y = menu.y() + MENU_PAD - sortMenuScroll;
+        for (SortKey key : SORT_MENU_ROWS) {
+            int height = key.code() == MENU_SEP ? layout().menuSepH() : layout().menuRowH();
+            if (key.code() == MENU_SEP) {
+                graphics.fill(menu.x() + 4, y + 1, menu.x() + menu.w() - 4, y + 2, HAIRLINE);
+            } else {
+                boolean hovered = inside && mouseY >= y && mouseY < y + height;
+                boolean usable = key.code() != MENU_FILTER || filterAvailable();
+                boolean active = isSortKeyActive(key);
+                int color = active ? ACCENT : (hovered ? TEXT : TEXT_DIM);
+                if (hovered && usable) {
+                    roundedFill(graphics, menu.x() + 2, y, menu.w() - 4, height, MENU_HOVER);
+                }
+                graphics.drawString(this.font, truncate(sortMenuLabel(key), menu.w() - 22),
+                        menu.x() + 8, y + 2, usable ? color : TEXT_MUTED, false);
+                if (active) {
+                    graphics.drawString(this.font, "•", menu.x() + menu.w() - 10, y + 2, ACCENT, false);
+                }
+            }
+            y += height;
+        }
+        graphics.disableScissor();
+        if (sortMenuScroll > 0) {
+            graphics.fill(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + 3, MENU_SCROLL_HINT);
+        }
+        if (sortMenuScroll < sortMenuMaxScroll()) {
+            graphics.fill(menu.x() + 1, menu.y() + menu.h() - 3,
+                    menu.x() + menu.w() - 1, menu.y() + menu.h() - 1, MENU_SCROLL_HINT);
+        }
+    }
+
+    // ---- 预设与主题菜单
+
+    private static final int PM_SAVE = -1;
+    private static final int PM_IMPORT = -2;
+    private static final int PM_EXPORT = -3;
+    private static final int PM_SEP = -4;
+    private static final int PM_NONE = -5;
+    private static final int PRESET_MENU_W = 154;
+    private static final int PC_OK = 0;
+    private static final int PC_CANCEL = 1;
+
+    private Rect presetRect() {
+        return layout().presetButton();
+    }
+
+    /** 左上角极简齿轮设置入口（主题、强调色、生存配件筛选等全部收进设置屏，保持改装界面干净整洁）。 */
+    private Rect settingsRect() {
+        return layout().themeButton();
+    }
+
+    private Rect themeRect() {
+        return settingsRect();
+    }
+
+    private void drawPresetButton(GuiGraphics graphics, int mouseX, int mouseY) {
+        Rect rect = presetRect();
+        boolean hovered = !dragging && rect.contains(mouseX, mouseY);
+        boolean active = hovered || presetMenuOpen;
+        if (blurActive()) {
+            blurBackdrop(graphics, rect.x(), rect.y(), rect.w(), rect.h());
+        }
+        roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
+                active ? ZtTheme.withAlpha(ACCENT, 0x2E) : ZtTheme.withAlpha(PANEL_BOTTOM, blurActive() ? 0x9C : 0xCC));
+        roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
+                active ? ACCENT : HAIRLINE);
+        drawIconPresets(graphics, rect.x() + 4, rect.y() + 3, active ? ACCENT : TEXT_DIM);
+        String label = I18n.get("gui.z_tweaks.refit.preset.button");
+        float sc = 0.76f;
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(rect.x() + 14f, rect.y() + 3f, 0);
+        pose.scale(sc, sc, 1f);
+        graphics.drawString(this.font, label, 0, 0, active ? TEXT : TEXT_DIM, false);
+        pose.popPose();
+        if (hovered) {
+            tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.preset.tooltip")), mouseX, mouseY);
+        }
+    }
+
+    private void drawSettingsButton(GuiGraphics graphics, int mouseX, int mouseY) {
+        Rect rect = settingsRect();
+        boolean hovered = !dragging && rect.contains(mouseX, mouseY);
+        if (blurActive()) {
+            blurBackdrop(graphics, rect.x(), rect.y(), rect.w(), rect.h());
+        }
+        roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
+                hovered ? ZtTheme.withAlpha(ACCENT, 0x2E) : ZtTheme.withAlpha(PANEL_BOTTOM, blurActive() ? 0x9C : 0xCC));
+        roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
+                hovered ? ACCENT : HAIRLINE);
+        drawIconGear(graphics, rect.x() + 3, rect.y() + 2, hovered ? ACCENT : TEXT_DIM);
+        if (hovered) {
+            tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.settings.tooltip")), mouseX, mouseY);
+        }
+    }
+
+    // ---------------------------------------------------------------- 塔科夫可视化预设管理器
+
+    private static final int PRESET_ROW_H = 28;
+    private static final int PRESET_HEADER_H = 15;
+    private static final int PRESET_SAVEBAR_H = 18;
+    private static final int PRESET_DETAIL_H = 24;
+    private static final int PRESET_FOOTER_H = 17;
+
+    private Rect presetManagerRect() {
+        int pad = layout().pad();
+        int top = presetRect().y() + presetRect().h() + 3;
+        int w = Math.min(268, Math.max(216, this.width - pad * 2));
+        int h = Math.min(220, Math.max(144, this.height - top - pad - 4));
+        return new Rect(pad, top, w, h);
+    }
+
+    private Rect presetManagerCloseRect() {
+        Rect panel = presetManagerRect();
+        return new Rect(panel.x() + panel.w() - 14, panel.y() + 2, 11, 10);
+    }
+
+    private Rect presetManagerImportRect() {
+        Rect panel = presetManagerRect();
+        int y = panel.y() + PRESET_HEADER_H + 3;
+        int w = 38;
+        return new Rect(panel.x() + panel.w() - 5 - w, y, w, 13);
+    }
+
+    private Rect presetManagerSaveRect() {
+        Rect imp = presetManagerImportRect();
+        int w = 38;
+        return new Rect(imp.x() - 3 - w, imp.y(), w, 13);
+    }
+
+    private Rect presetManagerInputRect() {
+        Rect panel = presetManagerRect();
+        Rect save = presetManagerSaveRect();
+        return new Rect(panel.x() + 5, save.y(), Math.max(40, save.x() - (panel.x() + 5) - 3), 13);
+    }
+
+    private Rect presetListAreaRect() {
+        Rect panel = presetManagerRect();
+        int top = panel.y() + PRESET_HEADER_H + PRESET_SAVEBAR_H + 3;
+        int bottom = panel.y() + panel.h() - PRESET_DETAIL_H - PRESET_FOOTER_H - 3;
+        return new Rect(panel.x() + 4, top, panel.w() - 8, Math.max(30, bottom - top));
+    }
+
+    private Rect presetStripAllRect() {
+        Rect panel = presetManagerRect();
+        int y = panel.y() + panel.h() - PRESET_FOOTER_H + 2;
+        String label = I18n.get("gui.z_tweaks.refit.preset.strip_all");
+        int w = Math.min(92, this.font.width(label) + 10);
+        return new Rect(panel.x() + 5, y, w, 13);
+    }
+
+    private int presetListMaxScroll() {
+        int contentH = presetViews.size() * PRESET_ROW_H;
+        return Math.max(0, contentH - presetListAreaRect().h());
+    }
+
+    private Rect presetRowApplyRect(Rect row) {
+        return new Rect(row.x() + row.w() - 86, row.y() + 3, 28, 11);
+    }
+
+    private Rect presetRowCopyRect(Rect row) {
+        return new Rect(row.x() + row.w() - 56, row.y() + 3, 26, 11);
+    }
+
+    private Rect presetRowDeleteRect(Rect row) {
+        return new Rect(row.x() + row.w() - 28, row.y() + 3, 25, 11);
+    }
+
+    private void drawPresetManager(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        Rect panel = presetManagerRect();
+        popup(graphics, panel.x(), panel.y(), panel.w(), panel.h());
+        // 顶部 2px 沙金战术色标
+        graphics.fill(panel.x() + 1, panel.y() + 1, panel.x() + 3, panel.y() + PRESET_HEADER_H - 1, ACCENT);
+
+        // 1. 标题栏：蓝图微标 + 配装预设 · 武器名 + 数量徽标 + 像素锐利 ×
+        Rect closeBtn = presetManagerCloseRect();
+        boolean closeHover = !dragging && closeBtn.contains(mouseX, mouseY);
+        roundedFill(graphics, closeBtn.x(), closeBtn.y(), closeBtn.w(), closeBtn.h(),
+                closeHover ? ZtTheme.withAlpha(BAD, 0x4A) : BADGE_BG);
+        roundedBorder(graphics, closeBtn.x(), closeBtn.y(), closeBtn.w(), closeBtn.h(),
+                closeHover ? BAD : HAIRLINE);
+        drawIconClose(graphics, closeBtn.x() + 3, closeBtn.y() + 2, closeHover ? TEXT : TEXT_DIM);
+
+        String countText = String.valueOf(presetViews.size());
+        float csc = 0.72f;
+        int countW = Math.round(this.font.width(countText) * csc) + 7;
+        int countX = closeBtn.x() - 3 - countW;
+        roundedFill(graphics, countX, panel.y() + 3, countW, 9, BADGE_BG);
+        roundedBorder(graphics, countX, panel.y() + 3, countW, 9, HAIRLINE);
+        PoseStack pmPose = graphics.pose();
+        pmPose.pushPose();
+        pmPose.translate(countX + (countW - this.font.width(countText) * csc) * 0.5f, panel.y() + 4.4f, 0);
+        pmPose.scale(csc, csc, 1f);
+        graphics.drawString(this.font, countText, 0, 0, TEXT_DIM, false);
+        pmPose.popPose();
+
+        drawIconPresets(graphics, panel.x() + 6, panel.y() + 4, ACCENT);
+        String title = I18n.get("gui.z_tweaks.refit.preset.manager_title")
+                + (headerGunName.isEmpty() ? "" : " · " + headerGunName);
+        float tsc = 0.78f;
+        pmPose.pushPose();
+        pmPose.translate(panel.x() + 16f, panel.y() + 4.2f, 0);
+        pmPose.scale(tsc, tsc, 1f);
+        graphics.drawString(this.font, truncate(title, Math.max(30, (int) ((countX - (panel.x() + 16) - 4) / tsc))),
+                0, 0, ACCENT_LIGHT, false);
+        pmPose.popPose();
+        graphics.fill(panel.x() + 4, panel.y() + PRESET_HEADER_H - 1,
+                panel.x() + panel.w() - 4, panel.y() + PRESET_HEADER_H, HAIRLINE);
+
+        // 若有待确认的应用（缺件/背包满）或剪贴板导入，直接在面板内展示可视化确认页
+        if (pendingPlan != null || pendingImport != null) {
+            drawInlinePresetConfirm(graphics, panel, mouseX, mouseY);
+            return;
+        }
+
+        // 2. 顶部快捷保存栏（输入框 + 保存/覆盖按钮 + 导入码按钮，无需二级菜单）
+        Rect inputR = presetManagerInputRect();
+        Rect saveR = presetManagerSaveRect();
+        Rect impR = presetManagerImportRect();
+        if (presetNameBox != null) {
+            inputBoxFrame(graphics, inputR, presetNameBox.isFocused());
+            presetNameBox.render(graphics, mouseX, mouseY, partialTick);
+        }
+        ResourceLocation gunId = heldGunId();
+        boolean exists = gunId != null && !presetName.isBlank() && PresetStore.exists(gunId, presetName.trim());
+        String saveLabel = I18n.get(exists
+                ? "gui.z_tweaks.refit.preset.overwrite_button"
+                : "gui.z_tweaks.refit.preset.save_button");
+        button(graphics, this.font, saveR, saveLabel, !dragging && saveR.contains(mouseX, mouseY), true, true);
+        neutralButtonFace(graphics, impR, !dragging && impR.contains(mouseX, mouseY), true);
+        graphics.drawCenteredString(this.font, I18n.get("gui.z_tweaks.refit.preset.import_short"),
+                impR.x() + impR.w() / 2, impR.y() + 2,
+                !dragging && impR.contains(mouseX, mouseY) ? TEXT : TEXT_DIM);
+
+        int saveBarBottom = panel.y() + PRESET_HEADER_H + PRESET_SAVEBAR_H + 1;
+        graphics.fill(panel.x() + 4, saveBarBottom, panel.x() + panel.w() - 4, saveBarBottom + 1, HAIRLINE);
+
+        // 3. 预设卡片列表（名称 + 就绪状态 + 迷你配件图标条 + 应用 / 复制 / 删除 明确按钮）
+        Rect listArea = presetListAreaRect();
+        presetMenuScroll = Mth.clamp(presetMenuScroll, 0, presetListMaxScroll());
+        LocalPlayer player = getMinecraft().player;
+        boolean creative = player != null && player.isCreative();
+        boolean liberate = liberateActive();
+
+        graphics.enableScissor(listArea.x(), listArea.y(), listArea.x() + listArea.w(), listArea.y() + listArea.h());
+        if (presetViews.isEmpty()) {
+            List<FormattedCharSequence> emptyLines = this.font.split(
+                    Component.translatable("gui.z_tweaks.refit.preset.empty_list"), listArea.w() - 16);
+            int ey = listArea.y() + Math.max(10, (listArea.h() - emptyLines.size() * 10) / 2);
+            for (int i = 0; i < emptyLines.size(); i++) {
+                graphics.drawCenteredString(this.font, emptyLines.get(i),
+                        listArea.x() + listArea.w() / 2, ey + i * 10, TEXT_MUTED);
+            }
+        } else {
+            boolean insideList = listArea.contains(mouseX, mouseY);
+            long nowMs = Util.getMillis();
+            if (deleteArmedPreset != null && nowMs > deleteArmedUntil) {
+                deleteArmedPreset = null;
+            }
+            for (int i = 0; i < presetViews.size(); i++) {
+                PresetView pv = presetViews.get(i);
+                int ry = listArea.y() + i * PRESET_ROW_H - presetMenuScroll;
+                if (ry + PRESET_ROW_H < listArea.y() || ry > listArea.y() + listArea.h()) {
+                    continue;
+                }
+                Rect row = new Rect(listArea.x() + 1, ry + 1, listArea.w() - 5, PRESET_ROW_H - 2);
+                boolean rowHover = !dragging && insideList && row.contains(mouseX, mouseY);
+                if (rowHover) {
+                    hoveredPresetIndex = i;
+                }
+                boolean isLast = pv.preset().name.equals(lastPresetName);
+
+                // 卡片底色与左竖条
+                int bg = rowHover ? ZtTheme.withAlpha(ACCENT, 0x24)
+                        : (i % 2 == 0 ? 0x16FFFFFF : 0x0AFFFFFF);
+                roundedFill(graphics, row.x(), row.y(), row.w(), row.h(), bg);
+                roundedBorder(graphics, row.x(), row.y(), row.w(), row.h(),
+                        rowHover ? ZtTheme.withAlpha(ACCENT, 0xCC) : ZtTheme.withAlpha(HAIRLINE, 0x88));
+                if (isLast || rowHover) {
+                    graphics.fill(row.x(), row.y() + 1, row.x() + 2, row.y() + row.h() - 1, ACCENT);
+                }
+
+                // 顶行：预设名 + 就绪胶囊
+                String statusText;
+                int statusColor;
+                if (!pv.plan().enoughSpace()) {
+                    statusText = I18n.get("gui.z_tweaks.refit.preset.status.no_space");
+                    statusColor = BAD;
+                } else if (!pv.plan().missing().isEmpty()) {
+                    statusText = I18n.get("gui.z_tweaks.refit.preset.status.missing",
+                            String.valueOf(pv.plan().missing().size()));
+                    statusColor = ACCENT;
+                } else if (creative && !liberate) {
+                    statusText = I18n.get("gui.z_tweaks.refit.preset.status.creative");
+                    statusColor = EXTERNAL_COLOR;
+                } else {
+                    statusText = I18n.get("gui.z_tweaks.refit.preset.status.ready");
+                    statusColor = OWNED_HIGHLIGHT;
+                }
+                Rect applyR = presetRowApplyRect(row);
+                Rect copyR = presetRowCopyRect(row);
+                Rect delR = presetRowDeleteRect(row);
+                int pillW = this.font.width(statusText) + 6;
+                int nameMaxW = Math.max(24, applyR.x() - (row.x() + 5) - pillW - 6);
+                String drawnName = truncate(pv.preset().name, nameMaxW);
+                graphics.drawString(this.font, drawnName, row.x() + 5, row.y() + 4,
+                        rowHover ? TEXT : (isLast ? ACCENT_LIGHT : TEXT_DIM), false);
+                tacticalPill(graphics, this.font, row.x() + 5 + this.font.width(drawnName) + 4,
+                        row.y() + 3, statusText, statusColor, ZtTheme.withAlpha(statusColor, 0x88));
+
+                // 明确单行操作按钮：[应用] [复制] [删/确认?]
+                boolean applyHover = rowHover && applyR.contains(mouseX, mouseY);
+                boolean copyHover = rowHover && copyR.contains(mouseX, mouseY);
+                boolean delHover = rowHover && delR.contains(mouseX, mouseY);
+                boolean delArmed = pv.preset().name.equals(deleteArmedPreset);
+
+                roundedFill(graphics, applyR.x(), applyR.y(), applyR.w(), applyR.h(),
+                        applyHover ? ZtTheme.withAlpha(OWNED_HIGHLIGHT, 0x55) : ZtTheme.withAlpha(ACCENT, 0x26));
+                roundedBorder(graphics, applyR.x(), applyR.y(), applyR.w(), applyR.h(),
+                        applyHover ? OWNED_HIGHLIGHT : ZtTheme.withAlpha(ACCENT, 0xAA));
+                graphics.drawCenteredString(this.font, I18n.get("gui.z_tweaks.refit.preset.apply_short"),
+                        applyR.x() + applyR.w() / 2, applyR.y() + 2, applyHover ? TEXT : ACCENT_LIGHT);
+
+                roundedFill(graphics, copyR.x(), copyR.y(), copyR.w(), copyR.h(),
+                        copyHover ? HOVER_OVERLAY : BADGE_BG);
+                roundedBorder(graphics, copyR.x(), copyR.y(), copyR.w(), copyR.h(),
+                        copyHover ? WHITE_OVERLAY : HAIRLINE);
+                graphics.drawCenteredString(this.font, I18n.get("gui.z_tweaks.refit.preset.copy_short"),
+                        copyR.x() + copyR.w() / 2, copyR.y() + 2, copyHover ? TEXT : TEXT_DIM);
+
+                roundedFill(graphics, delR.x(), delR.y(), delR.w(), delR.h(),
+                        delArmed ? ZtTheme.withAlpha(BAD, 0x66) : (delHover ? ZtTheme.withAlpha(BAD, 0x35) : BADGE_BG));
+                roundedBorder(graphics, delR.x(), delR.y(), delR.w(), delR.h(),
+                        delArmed || delHover ? BAD : HAIRLINE);
+                String delLabel = I18n.get(delArmed
+                        ? "gui.z_tweaks.refit.preset.delete_confirm"
+                        : "gui.z_tweaks.refit.preset.delete_short");
+                graphics.drawCenteredString(this.font, delLabel,
+                        delR.x() + delR.w() / 2, delR.y() + 2, delArmed || delHover ? TEXT : TEXT_MUTED);
+
+                // 底行：迷你 12×12 配件图标预览条 + 每个配件的拥有/缺件微色条
+                int ix = row.x() + 5;
+                int iy = row.y() + 14;
+                PoseStack pose = graphics.pose();
+                for (int k = 0; k < pv.icons().size() && ix + 13 < row.x() + row.w() - 4; k++) {
+                    ItemStack iconStack = pv.icons().get(k);
+                    boolean ok = pv.ownedFlags().get(k);
+                    pose.pushPose();
+                    pose.translate(ix, iy, 0);
+                    pose.scale(0.75f, 0.75f, 1f);
+                    graphics.renderItem(iconStack, 0, 0);
+                    pose.popPose();
+                    graphics.fill(ix, iy + 11, ix + 11, iy + 12, ok ? OWNED_HIGHLIGHT : BAD);
+                    ix += 14;
+                }
+            }
+        }
+        graphics.disableScissor();
+
+        // 列表滚动条
+        int maxScroll = presetListMaxScroll();
+        if (maxScroll > 0) {
+            int trackX = listArea.x() + listArea.w() - 2;
+            int trackH = listArea.h() - 2;
+            graphics.fill(trackX, listArea.y() + 1, trackX + 2, listArea.y() + 1 + trackH, TRACK_BG);
+            int totalH = Math.max(1, presetViews.size() * PRESET_ROW_H);
+            int thumbH = Math.max(10, trackH * listArea.h() / totalH);
+            int thumbY = listArea.y() + 1 + Math.round((trackH - thumbH) * (presetMenuScroll / (float) maxScroll));
+            graphics.fill(trackX, thumbY, trackX + 2, thumbY + thumbH, ACCENT_MARK);
+        }
+
+        // 4. 悬停预设明细条（展示该预设每个槽位的具体配件名称与状态）
+        int detailTop = listArea.y() + listArea.h() + 2;
+        graphics.fill(panel.x() + 4, detailTop, panel.x() + panel.w() - 4, detailTop + 1, HAIRLINE);
+        graphics.fill(panel.x() + 4, detailTop + 1, panel.x() + panel.w() - 4, detailTop + PRESET_DETAIL_H,
+                ZtTheme.withAlpha(PANEL_BOTTOM, 0xA8));
+        PresetView focus = hoveredPresetIndex >= 0 && hoveredPresetIndex < presetViews.size()
+                ? presetViews.get(hoveredPresetIndex)
+                : (presetViews.isEmpty() ? null : presetViews.get(0));
+        if (focus != null) {
+            StringBuilder summary = new StringBuilder();
+            for (AttachmentType st : SLOT_TYPES) {
+                String attId = focus.preset().attachments.get(st.name());
+                if (attId != null) {
+                    if (!summary.isEmpty()) {
+                        summary.append("  ·  ");
+                    }
+                    summary.append(slotName(st)).append(": ").append(nameOfId(attId));
+                }
+            }
+            float sc = 0.72f;
+            List<FormattedCharSequence> lines = this.font.split(
+                    Component.literal(summary.toString()), Math.max(40, (int) ((panel.w() - 16) / sc)));
+            PoseStack pose = graphics.pose();
+            pose.pushPose();
+            pose.translate(panel.x() + 7, detailTop + 3.5f, 0);
+            pose.scale(sc, sc, 1f);
+            for (int i = 0; i < Math.min(2, lines.size()); i++) {
+                graphics.drawString(this.font, lines.get(i), 0, i * 11,
+                        hoveredPresetIndex >= 0 ? TEXT : TEXT_DIM, false);
+            }
+            pose.popPose();
+        }
+
+        // 5. 底部工具条：一键卸全装 + 3D 悬停预览提示
+        int footTop = panel.y() + panel.h() - PRESET_FOOTER_H;
+        graphics.fill(panel.x() + 4, footTop, panel.x() + panel.w() - 4, footTop + 1, HAIRLINE);
+        Rect stripR = presetStripAllRect();
+        boolean stripHover = !dragging && stripR.contains(mouseX, mouseY);
+        button(graphics, this.font, stripR, I18n.get("gui.z_tweaks.refit.preset.strip_all"),
+                stripHover, false, headerInstalledCount > 0);
+        String hint = I18n.get("gui.z_tweaks.refit.preset.hint_preview");
+        float hsc = 0.72f;
+        int hw = Math.round(this.font.width(hint) * hsc);
+        PoseStack pose = graphics.pose();
+        pose.pushPose();
+        pose.translate(panel.x() + panel.w() - 6 - hw, footTop + 5.5f, 0);
+        pose.scale(hsc, hsc, 1f);
+        graphics.drawString(this.font, hint, 0, 0, TEXT_MUTED, false);
+        pose.popPose();
+    }
+
+    /** 预设管理器内嵌确认卡片（导入预览或生存缺件确认，带配件图标）。 */
+    private void drawInlinePresetConfirm(GuiGraphics graphics, Rect panel, int mouseX, int mouseY) {
+        List<String> lines = presetConfirmLines();
+        int y = panel.y() + PRESET_HEADER_H + 8;
+        for (int i = 0; i < lines.size(); i++) {
+            graphics.drawString(this.font, truncate(lines.get(i), panel.w() - 16),
+                    panel.x() + 8, y + i * 12, i == 0 ? ACCENT_LIGHT : TEXT_DIM, false);
+        }
+        PresetStore.Preset target = pendingPlan != null ? pendingPlan.preset() : pendingImport;
+        if (target != null) {
+            int ix = panel.x() + 8;
+            int iy = y + lines.size() * 12 + 6;
+            for (AttachmentType st : SLOT_TYPES) {
+                String idStr = target.attachments.get(st.name());
+                if (idStr != null && ix + 20 < panel.x() + panel.w() - 8) {
+                    ResourceLocation id = ResourceLocation.tryParse(idStr);
+                    if (id != null) {
+                        ItemStack stack = AttachmentItemBuilder.create().setId(id).build();
+                        itemCell(graphics, ix, iy, 18, false, false, false);
+                        graphics.renderItem(stack, ix + 1, iy + 1);
+                        ix += 21;
+                    }
+                }
+            }
+        }
+        Rect ok = inlineConfirmOkRect(panel);
+        Rect cancel = inlineConfirmCancelRect(panel);
+        button(graphics, this.font, ok, I18n.get("gui.z_tweaks.refit.preset.confirm"),
+                !dragging && ok.contains(mouseX, mouseY), true, true);
+        button(graphics, this.font, cancel, I18n.get("gui.z_tweaks.refit.preset.cancel"),
+                !dragging && cancel.contains(mouseX, mouseY), false, true);
+    }
+
+    private Rect inlineConfirmOkRect(Rect panel) {
+        int h = 15;
+        return new Rect(panel.x() + 8, panel.y() + panel.h() - h - 6, panel.w() / 2 - 11, h);
+    }
+
+    private Rect inlineConfirmCancelRect(Rect panel) {
+        int h = 15;
+        return new Rect(panel.x() + panel.w() / 2 + 3, panel.y() + panel.h() - h - 6, panel.w() / 2 - 11, h);
+    }
+
+    private Rect presetConfirmRect() {
+        int width = 250;
+        int height = MENU_PAD * 2 + presetConfirmLines().size() * 11 + layout().menuRowH() + 4;
+        int top = presetRect().y() + presetRect().h() + 2;
+        return new Rect(presetRect().x(), Math.min(top, Math.max(2, this.height - height - 4)), width, height);
+    }
+
+    private List<String> presetConfirmLines() {
+        List<String> lines = new ArrayList<>();
+        if (pendingPlan != null) {
+            PresetPlan plan = pendingPlan;
+            lines.add(I18n.get("gui.z_tweaks.refit.preset.apply_title", plan.preset().name));
+            lines.add(I18n.get("gui.z_tweaks.refit.preset.apply_counts",
+                    String.valueOf(plan.installs().size()),
+                    String.valueOf(plan.unloads().size()),
+                    String.valueOf(plan.missing().size())));
+            for (int i = 0; i < Math.min(4, plan.missing().size()); i++) {
+                lines.add("· " + plan.missing().get(i));
+            }
+            if (!plan.enoughSpace()) {
+                lines.add(I18n.get("gui.z_tweaks.refit.preset.no_space"));
+            }
+        } else if (pendingImport != null) {
+            lines.add(I18n.get("gui.z_tweaks.refit.preset.import_title", pendingImport.name));
+            lines.add(I18n.get("gui.z_tweaks.refit.preset.import_counts",
+                    String.valueOf(pendingImport.attachments.size()), pendingImport.gun));
+        }
+        return lines;
+    }
+
+    private int presetConfirmKeyAt(double mouseX, double mouseY) {
+        Rect panel = presetConfirmRect();
+        if (!panel.contains(mouseX, mouseY)) {
+            return -1;
+        }
+        int rowTop = panel.y() + panel.h() - layout().menuRowH() - 3;
+        if (mouseY < rowTop) {
+            return -1;
+        }
+        return mouseX < panel.x() + panel.w() / 2 ? PC_OK : PC_CANCEL;
+    }
+
+    private void drawPresetConfirm(GuiGraphics graphics, int mouseX, int mouseY) {
+        Rect panel = presetConfirmRect();
+        popup(graphics, panel.x(), panel.y(), panel.w(), panel.h());
+        List<String> lines = presetConfirmLines();
+        for (int i = 0; i < lines.size(); i++) {
+            graphics.drawString(this.font, truncate(lines.get(i), panel.w() - 14),
+                    panel.x() + 7, panel.y() + MENU_PAD + i * 11, i == 0 ? TEXT : TEXT_DIM, false);
+        }
+        int rowH = Math.max(12, layout().menuRowH());
+        Rect ok = new Rect(panel.x() + 4, panel.y() + panel.h() - rowH - 2, panel.w() / 2 - 6, rowH);
+        Rect cancel = new Rect(panel.x() + panel.w() / 2 + 2, ok.y(), panel.w() / 2 - 6, rowH);
+        button(graphics, this.font, ok, I18n.get("gui.z_tweaks.refit.preset.confirm"),
+                !dragging && ok.contains(mouseX, mouseY), true, true);
+        button(graphics, this.font, cancel, I18n.get("gui.z_tweaks.refit.preset.cancel"),
+                !dragging && cancel.contains(mouseX, mouseY), false, true);
+    }
+
+    // ---------------------------------------------------------------- 动效 / 模糊 / 过渡 / HUD / Toast
+
+    /** 在主手 3D 枪械渲染前为世界场景叠加柔和的塔科夫景深高斯虚化（受设置里的「毛玻璃模糊」开关控制）。 */
+    public void applyWorldBackdropBlur() {
+        ThemeBlur blur = ZtUi.blur();
+        boolean enabled = blur.enabled()
+                && ZtConfig.BLUR.get()
+                && !motionDegraded
+                && ZtUi.theme().surface() != ZtTheme.Surface.SOLID;
+        if (!enabled) {
+            return;
+        }
+        screenBlur.blurWorldInPlace(getMinecraft(), blur.strength());
+    }
+
     private void updateScreenBlur() {
         ThemeBlur blur = ZtUi.blur();
         boolean enabled = blur.enabled()
                 && ZtConfig.BLUR.get()
                 && !motionDegraded
-                && ZtUi.theme().surface() == ZtTheme.Surface.GLASS;
+                && ZtUi.theme().surface() != ZtTheme.Surface.SOLID;
         screenBlur.update(getMinecraft(), this.width, this.height, blur.strength(), enabled);
     }
 
-    @Override
-    public void removed() {
-        screenBlur.close();
-        super.removed();
-    }
-
-    /** 当前应该播放的氛围动效：配置档位与自动降级都在这道闸门里。 */
     private ThemeEffect activeEffect() {
         if (motionDegraded) {
             return ThemeEffect.NONE;
         }
-        ZtConfig.Motion mode = ZtConfig.MOTION.get();
-        return mode == ZtConfig.Motion.FULL ? ZtUi.effect() : ThemeEffect.NONE;
+        return ZtConfig.MOTION.get() == ZtConfig.Motion.FULL ? ZtUi.effect() : ThemeEffect.NONE;
     }
 
-    /**
-     * 帧率预算：连续 3 个 1 秒窗口低于 45 FPS 就把粒子关掉（只降不升，直到下次进屏）。
-     * 只统计、不做任何渲染决策之外的事，HUD 不读它。
-     */
     private void trackMotionBudget() {
         long now = System.nanoTime();
         if (fpsWindowNanos == 0L) {
@@ -1363,17 +3432,11 @@ public class ZtRefitScreen extends GunRefitScreen {
         fpsFrames = 0;
     }
 
-    /** 前景粒子只允许出现在 3D 预览区：候选框左侧、详情条上方。 */
     private Rect effectForegroundArea() {
         int right = candidateListVisible() ? listRect().x() - 4 : this.width;
-        int bottom = detailY() - 4;
-        return new Rect(0, 0, Math.max(0, right), Math.max(0, bottom));
+        return new Rect(0, 22, Math.max(0, right), Math.max(0, this.height - 26));
     }
 
-    /**
-     * 开始切主题：几何与 metrics 立刻换成目标（命中永远用最终几何），调色板在 180ms 里插值，
-     * chrome/effect 在中点切换，同时压一层正弦遮罩把切换藏起来。
-     */
     private void beginThemeTransition(ZtTheme from, ThemeSpec target) {
         ZtTheme to = target.theme();
         if (from.id().equals(to.id())) {
@@ -1383,6 +3446,7 @@ public class ZtRefitScreen extends GunRefitScreen {
             ZtUi.refresh();
             rebuildLayout();
             relayoutWidgets();
+            layoutSubOptions();
             return;
         }
         transitionFrom = from;
@@ -1394,9 +3458,9 @@ public class ZtRefitScreen extends GunRefitScreen {
         ZtUi.setMetrics(target.metrics());
         rebuildLayout();
         relayoutWidgets();
+        layoutSubOptions();
     }
 
-    /** 每帧推进主题过渡；进度到 0.5 换 chrome/effect，到 1 落定并清状态。 */
     private void updateThemeTransition() {
         if (transitionFrom == null) {
             return;
@@ -1404,7 +3468,6 @@ public class ZtRefitScreen extends GunRefitScreen {
         long elapsed = System.nanoTime() - transitionStartNanos;
         float t = Math.min(1f, elapsed / (THEME_TRANSITION_MS * 1_000_000f));
         float eased = t * t * (3f - 2f * t);
-
         if (t >= 0.5f && !transitionChromeSwapped) {
             ThemeSpec target = ThemeRegistry.resolve(transitionTo.id());
             ZtUi.setChrome(target.chrome());
@@ -1416,6 +3479,7 @@ public class ZtRefitScreen extends GunRefitScreen {
             ZtUi.refresh();
             rebuildLayout();
             relayoutWidgets();
+            layoutSubOptions();
             transitionFrom = null;
             transitionTo = null;
             return;
@@ -1424,7 +3488,6 @@ public class ZtRefitScreen extends GunRefitScreen {
         ZtUi.apply(ZtTheme.lerp(transitionFrom, transitionTo, eased), accent & 0xFFFFFF);
     }
 
-    /** 过渡期的正弦压暗：0 → 峰值 → 0，用来遮住 chrome/metrics 在 0.5 处的硬切。 */
     private void drawTransitionDim(GuiGraphics graphics) {
         if (transitionFrom == null) {
             return;
@@ -1438,941 +3501,6 @@ public class ZtRefitScreen extends GunRefitScreen {
         graphics.fill(0, 0, this.width, this.height, Math.round(dim * 255f) << 24);
     }
 
-    /**
-     * 详情条的底边永远在槽位条面板**上方** {@code slotGap} 处 ——
-     * 底栏的边框压到信息框上，是用户实机反馈里明确不许发生的一条。
-     */
-    private int detailY() {
-        return layout().detail().y();
-    }
-
-    // ---------------------------------------------------------------- 详情条的列几何
-    // 列位全部来自布局快照（见 RefitLayout）；这里只做转发，不再自己算。
-    // 概览态的信息卡是另一套排版（按 share 三等分，见 INFO_COLUMN_SHARE），刻意不同。
-
-    /** 详情条内容区的左边界与总宽。 */
-    private int detailLeft() {
-        return layout().detail().x();
-    }
-
-    /** 左列（配件卡 / 名字 + 描述）宽度：由主题的 detail_left_ratio 决定。 */
-    private int detailLeftWidth() {
-        return layout().detailLeftWidth();
-    }
-
-    /** 左列与右半边之间的间隔。 */
-    private static final int DETAIL_LEFT_GAP = 6;
-    /** 右半边三栏之间的间隔。 */
-    private static final int DETAIL_COLUMN_GAP = 7;
-    /** 右半边三等分前要先扣掉的宽度：一道左间隔 + 两道栏间隔 + 右侧留白。 */
-    private static final int DETAIL_RIGHT_RESERVE = DETAIL_LEFT_GAP + 2 * DETAIL_COLUMN_GAP + 6;
-
-    private int detailColumnWidth() {
-        return layout().detailColumnWidth();
-    }
-
-    /** 右半边第 {@code index} 栏的左边（0 = Pros、1 = Cons、2 = 变化列）。 */
-    private int detailColumnLeft(int index) {
-        int[] columns = layout().detailColumns();
-        return columns[Math.max(0, Math.min(columns.length - 1, index))];
-    }
-
-    /** 第 index 个槽位的方块矩形：直接取布局快照（列内居中由布局负责）。 */
-    private Rect slotRect(int index) {
-        List<Rect> slots = layout().slots();
-        return slots.get(Math.max(0, Math.min(slots.size() - 1, index)));
-    }
-
-    private void drawSlotBar(GuiGraphics graphics, int mouseX, int mouseY) {
-        List<AttachmentType> types = slotTypes();
-        Rect bar = layout().slotBar();
-        int step = layout().slotStep();
-        AttachmentType current = RefitTransform.getCurrentTransformType();
-        ItemStack gun = gunStack();
-        IGun iGun = IGun.getIGunOrNull(gun);
-
-        // 整条槽位条坐在一块圆角渐变面板上：3D 画面上直接摆一排方块会"飘"，加个托底就有层次。
-        // 面板矩形来自布局快照，方块与文字都在里面。
-        panel(graphics, bar.x(), bar.y(), bar.w(), bar.h());
-
-        for (int i = 0; i < types.size(); i++) {
-            AttachmentType type = types.get(i);
-            Rect rect = slotRect(i);
-            boolean hovered = rect.contains(mouseX, mouseY) && !dragging;
-            boolean isCurrent = type == current;
-            boolean allowed = iGun != null && iGun.allowAttachmentType(gun, type);
-
-            if (allowed) {
-                if (isCurrent) {
-                    // 当前槽位：上浓下淡的强调色渐变，比一整块平铺更像"被点亮"
-                    roundedFillGradient(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
-                            ACCENT_SOFT, ZtTheme.withAlpha(ACCENT, 0x16));
-                } else {
-                    roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
-                            hovered ? HOVER_OVERLAY : SLOT_BG);
-                }
-                roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(),
-                        isCurrent ? ACCENT : (hovered ? WHITE_OVERLAY : BORDER_STRONG));
-            } else {
-                // 不支持的槽位：压暗 + 红褐描边，一眼看出点不动（点了也会弹提示）
-                roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(), SHADOW);
-                roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(), BROKEN_BORDER);
-            }
-
-            ItemStack installed = iGun == null ? ItemStack.EMPTY : iGun.getAttachment(gun, type);
-            if (!installed.isEmpty()) {
-                graphics.renderItem(installed, rect.x() + 3, rect.y() + 3);
-            } else {
-                graphics.drawCenteredString(this.font, "+", rect.x() + rect.w() / 2, rect.y() + 7,
-                        allowed ? TEXT_MUTED : BROKEN_TEXT);
-            }
-
-            // 名字写在方块**下方**（紧贴方块），整块仍在底栏面板里：上下都不越界
-            String label = truncate(slotName(type), step - 2);
-            int labelColor = !allowed ? BLOCKED : (isCurrent ? ACCENT : (hovered ? TEXT : TEXT_DIM));
-            graphics.drawCenteredString(this.font, label, rect.x() + rect.w() / 2, rect.y() + rect.h() + 1, labelColor);
-            // 当前槽位在方块下沿压一条强调线，比整块高亮更克制、也更不抢枪的视觉
-            if (isCurrent) {
-                int w = this.font.width(label);
-                int cx = rect.x() + rect.w() / 2;
-                graphics.fill(cx - w / 2, rect.y() + rect.h() - 1, cx + w / 2, rect.y() + rect.h(), ACCENT);
-            }
-
-            if (hovered) {
-                // 槽位条现在有两种按法：装着配件的槽位把"右键=卸下"直接写进提示，省得玩家去猜
-                String hint = !allowed
-                        ? I18n.get("gui.z_tweaks.refit.msg.slot_not_allowed", slotName(type))
-                        : (installed.isEmpty() ? slotName(type)
-                        : slotName(type) + "\n" + I18n.get("gui.z_tweaks.refit.tip.right_click_unload"));
-                tooltip(Component.literal(hint), (int) mouseX, (int) mouseY);
-            }
-        }
-    }
-
-    /**
-     * 候选框是否可见：概览态（{@link AttachmentType#NONE}）没有"当前槽位"，候选列表必然为空，
-     * 此时整块不画。绘制、点击命中、滚轮判定共用这一个判定，隐藏后该区域归 3D 预览。
-     */
-    private boolean candidateListVisible() {
-        return RefitTransform.getCurrentTransformType() != AttachmentType.NONE;
-    }
-
-    /** 候选面板矩形：绘制、点击命中、滚轮判定三者共用同一来源。 */
-    private Rect listRect() {
-        return layout().list();
-    }
-
-    /** 候选面板第 i 行的矩形（i 从 0 开始，不含滚动偏移）。两行之间留 2px 缝，观感更透气。 */
-    private Rect rowRect(Rect list, int i) {
-        RefitLayout snapshot = layout();
-        return new Rect(list.x() + 3, list.y() + snapshot.listHeader() + i * snapshot.rowH(),
-                list.w() - 6, snapshot.rowH() - 2);
-    }
-
-    private void drawCandidateList(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        Rect list = listRect();
-        int x = list.x();
-        int y = list.y();
-        int height = list.h();
-        int right = x + list.w();
-
-        panel(graphics, x, y, list.w(), height);
-
-        // 标题 + 数量徽标（数量是玩家最关心的信息，单独给它一个胶囊）
-        ThemeChrome.TitleBar titleBar = chrome().titleBar();
-        ThemeChrome.TitleStyle titleStyle = titleBar.style();
-        boolean texturedTitle = titleBar.slice() != null;
-        int titleColor = ACCENT;
-        if (texturedTitle) {
-            ThemeChrome.NineSlice slice = titleBar.slice();
-            graphics.blitNineSliced(slice.texture(), x + 1, y + 1, list.w() - 2,
-                    layout().listHeader() - 1, slice.left(), slice.top(), slice.right(), slice.bottom(),
-                    slice.width(), slice.height(), slice.u(), slice.v());
-            titleColor = ZtUi.theme().onLightPanel() ? TEXT : ACCENT_LIGHT;
-        } else if (titleStyle == ThemeChrome.TitleStyle.BANNER) {
-            int headerBottom = y + layout().listHeader() - 1;
-            graphics.fillGradient(x + 1, y + 1, x + list.w() - 1, headerBottom,
-                    ZtTheme.withAlpha(ACCENT, 0x38), ZtTheme.withAlpha(ACCENT, 0x10));
-            titleColor = ZtUi.theme().onLightPanel() ? TEXT : ACCENT_LIGHT;
-        }
-        graphics.drawString(this.font, I18n.get("gui.z_tweaks.refit.candidates.title"), x + 6, y + 4,
-                titleColor, true);
-        String count = String.valueOf(candidates.size());
-        int badgeW = this.font.width(count) + 9;
-        int badgeX = right - 7 - badgeW;
-        roundedFill(graphics, badgeX, y + 2, badgeW, 10, BADGE_BG);
-        roundedBorder(graphics, badgeX, y + 2, badgeW, 10, HAIRLINE);
-        graphics.drawCenteredString(this.font, count, badgeX + badgeW / 2, y + 3, TEXT_DIM);
-        // 「这里装不了配件」是整个槽位的事：逐行贴同一句话是成片的重复，标题行说一次。
-        // 太挤就不画（英文标题更长），行内角标还在，信息不丢。
-        if (hasNoWhitelistRows()) {
-            String note = I18n.get("gui.z_tweaks.refit.blocked.slot");
-            int noteX = badgeX - 5 - this.font.width(note);
-            int titleRight = x + 6 + this.font.width(I18n.get("gui.z_tweaks.refit.candidates.title"));
-            if (noteX > titleRight + 4) {
-                graphics.drawString(this.font, note, noteX, y + 4, BLOCKED, false);
-            }
-        }
-        if (!texturedTitle) {
-            int headerRule = y + layout().listHeader() - 3;
-            graphics.fill(x + 4, headerRule, right - 4, headerRule + 1, HAIRLINE);
-            // 标题下沿先压一小段强调色再交给发丝线：一个小小的"分节"记号，不额外占行高
-            graphics.fill(x + 4, headerRule, Math.min(x + 26, right - 4), headerRule + 1,
-                    ZtTheme.withAlpha(ACCENT, 0xAA));
-        }
-
-        int rows = visibleRows();
-        int maxScroll = Math.max(0, candidates.size() - rows);
-        scroll = Math.max(0, Math.min(scroll, maxScroll));
-        hoveredRow = -1;
-        int listTop = y + layout().listHeader();
-
-        if (candidates.isEmpty()) {
-            // 空列表有三种成因，不能混用一句：被搜索词筛没了 / 枪包压根没声明白名单 /
-            // 白名单里有、但你现在手上没有能装的。第二句与行内角标用同一串字 ——
-            // 同一个成因，同一个说法。
-            String key;
-            if (!searchQuery.isBlank()) {
-                key = "gui.z_tweaks.refit.candidates.no_match";
-            } else if (whitelistEmpty(heldGunId())) {
-                key = "gui.z_tweaks.refit.blocked.slot";
-            } else {
-                key = "gui.z_tweaks.refit.candidates.empty";
-            }
-            graphics.drawString(this.font, I18n.get(key), x + 6, listTop + 4, TEXT_MUTED, false);
-        }
-
-        // 裁剪：滚动/悬停的行不会越出面板边线
-        graphics.enableScissor(x + 1, listTop, right - 1, listTop + rows * layout().rowH());
-        int firstBlocked = firstBlockedIndex();
-        boolean liberate = liberateActive();
-        for (int i = 0; i < rows && scroll + i < candidates.size(); i++) {
-            int index = scroll + i;
-            Rect row = rowRect(list, i);
-            boolean isSelected = index == selected;
-            boolean hovered = !dragging && row.contains(mouseX, mouseY);
-            if (hovered) {
-                hoveredRow = index;
-            }
-            Candidate entry = candidates.get(index);
-            boolean owned = entry.invSlot() >= 0;
-            String badge = blockedKey(entry.allow());
-            // 这行现在能不能装 = 可安装 且（在背包里 或 随意配件生效）。按钮、双击、这里的灰显
-            // 三处走同一条判据，不能各写一份。
-            boolean installable = entry.allow() == AllowState.OK && (owned || liberate);
-
-            if (index == firstBlocked) {
-                // 不可安装那批的上面压一条线把它隔开：不折叠、不分组，一条线就够了。
-                // 画在行间那 2px 的缝里，不额外吃一行高度；铺满整条缝才看得见（早先只画 1px、
-                // 40% 白，实机反馈是"没看见"）。
-                graphics.fill(row.x() + 2, row.y() - 2, row.x() + row.w() - 2, row.y(), DIVIDER);
-            }
-            if (isSelected) {
-                switch (chrome().selection().style()) {
-                    case FILL -> roundedFill(graphics, row.x(), row.y(), row.w(), row.h(),
-                            ZtTheme.withAlpha(ACCENT, 0x66));
-                    case GLOW -> {
-                        roundedFill(graphics, row.x(), row.y(), row.w(), row.h(),
-                                ZtTheme.withAlpha(ACCENT, 0x30));
-                        roundedBorder(graphics, row.x(), row.y(), row.w(), row.h(), ACCENT);
-                    }
-                    default -> roundedFillGradient(graphics, row.x(), row.y(), row.w(), row.h(),
-                            ACCENT_SOFT, ZtTheme.withAlpha(ACCENT, 0x18));
-                }
-            } else if (hovered) {
-                roundedFill(graphics, row.x(), row.y(), row.w(), row.h(), HOVER_OVERLAY);
-            }
-            // 左侧强调竖条：BAR 样式下选中与悬停都用；FILL/GLOW 已有整行标记，不叠竖条
-            if (hovered || (isSelected && chrome().selection().style() == ThemeChrome.SelectionStyle.BAR)) {
-                graphics.fill(row.x(), row.y() + 1, row.x() + 2, row.y() + row.h() - 1,
-                        isSelected ? ACCENT : WHITE_OVERLAY);
-            }
-            graphics.renderItem(entry.stack(), row.x() + 5, row.y() + 1);
-            if (!installable) {
-                // 图标盖一层半透明黑：点不动的行才有 —— 没带在身上的（服务端取不到件）
-                // 与不可安装的（服务端两份包都会拒）。不标出来会让"能预览"被误读成"能装"。
-                // 前者只在创造模式看得到，后者只在玩家真握着它时出现。
-                graphics.fill(row.x() + 5, row.y() + 1, row.x() + 21, row.y() + 17, ICON_DIM);
-            }
-            // 名字在 rebuildCandidates 里已经算好存在 Candidate 上，这里直接用，不再逐帧查索引
-            String name = entry.name();
-            int badgeWidth = badge == null ? 0 : this.font.width(badge) + 5;
-            graphics.drawString(this.font, this.font.plainSubstrByWidth(name, row.w() - 34 - badgeWidth),
-                    row.x() + 24, row.y() + 5, installable ? TEXT : TEXT_MUTED, false);
-            if (badge != null) {
-                // 角标必须是文字：列表里已经有另一种灰（没带在身上的），光靠颜色分不开这两种"点不动"。
-                // 名字按剩余宽度截断即可 —— 悬停有完整名字的 tooltip，不为角标加宽面板。
-                graphics.drawString(this.font, badge, row.x() + row.w() - 3 - this.font.width(badge),
-                        row.y() + 5, BLOCKED, false);
-            }
-            if (hovered) {
-                tooltip(Component.literal(name), (int) mouseX, (int) mouseY);
-            }
-        }
-        graphics.disableScissor();
-
-        if (maxScroll > 0) {
-            int trackX = right - 3;
-            int trackTop = listTop + 1;
-            int trackH = rows * layout().rowH() - 2;
-            graphics.fill(trackX, trackTop, trackX + 2, trackTop + trackH, TRACK_BG);
-            int thumbH = Math.max(8, trackH * rows / candidates.size());
-            int thumbY = trackTop + Math.round((trackH - thumbH) * (scroll / (float) maxScroll));
-            graphics.fill(trackX, thumbY, trackX + 2, thumbY + thumbH, ACCENT_MARK);
-        }
-
-        // 搜索框：面板是在 super.render 之后画的，不在这里补画一次会被面板盖住
-        if (searchBox != null) {
-            searchBox.render(graphics, mouseX, mouseY, partialTick);
-        }
-        drawSortButton(graphics, mouseX, mouseY);
-        if (sortMenuOpen && candidateListVisible()) {
-            drawSortMenu(graphics, mouseX, mouseY);
-        }
-    }
-
-    /**
-     * 底部这一行右侧的排序按钮：显示当前排序方式（如"后坐力 优→劣"），点击展开排序 / 筛选层。
-     *
-     * <p>自绘而非用 {@link ZtUi#button}：那个 helper 是安装/卸下的绿红语义（primary/secondary），
-     * 排序是中性控件，套上去会让人误以为它是个"确认/取消"。观感对齐同一行的搜索框。</p>
-     *
-     * <p>弹出层展开期间按钮保持"按下"的样子，让玩家看得出这层是从哪冒出来的。</p>
-     */
-    // ---------------------------------------------------------------- 预设（issue #10）
-
-    /** 弹层里的行：{@code 0..n-1} = 预设，其余是几个固定动作。与排序弹层同一套写法。 */
-    private static final int PM_SAVE = -1;
-    private static final int PM_IMPORT = -2;
-    private static final int PM_EXPORT = -3;
-    private static final int PM_SEP = -4;
-    private static final int PM_NONE = -5;
-    private static final int PRESET_MENU_W = 154;
-    /** 确认面板里两行：确认 / 取消。 */
-    private static final int PC_OK = 0;
-    private static final int PC_CANCEL = 1;
-
-    /**
-     * 左上角的"预设"按钮。**放左上角是用户实测后的定案**：预设是整枪层面的事，不跟详情条抢地方，
-     * 也不受"概览态不画安装 / 卸下按钮"那条规则影响 —— 两种模式下都在同一个地方。
-     */
-    private Rect presetRect() {
-        return layout().presetButton();
-    }
-
-    private void drawPresetButton(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect rect = presetRect();
-        boolean hovered = !dragging && rect.contains(mouseX, mouseY);
-        boolean active = hovered || presetMenuOpen;
-        neutralButtonFace(graphics, rect, active, true);
-        graphics.drawCenteredString(this.font, I18n.get("gui.z_tweaks.refit.preset.button"),
-                rect.x() + rect.w() / 2, rect.y() + 2, active ? TEXT : TEXT_DIM);
-        if (hovered) {
-            tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.preset.tooltip")),
-                    (int) mouseX, (int) mouseY);
-        }
-    }
-
-    // ---------------------------------------------------------------- 主题（ADR-0007）
-
-    /** 主题弹层里的行：{@code >= 0} = 主题表里的第 n 个，其余是固定动作。与预设 / 排序同一套写法。 */
-    private static final int TM_ACCENT = -1;
-    private static final int TM_RESET = -2;
-    private static final int TM_SEP = -3;
-    private static final int TM_NONE = -4;
-    private static final int THEME_MENU_W = 150;
-
-    /**
-     * 左上角的"主题"按钮：紧挨"预设"右边、同尺寸，内容是**色块 + 当前主题缩写** ——
-     * 它是"当前状态指示器"，瞥一眼就该知道现在是什么主题。
-     */
-    private Rect themeRect() {
-        return layout().themeButton();
-    }
-
-    private void drawThemeButton(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect rect = themeRect();
-        boolean hovered = !dragging && rect.contains(mouseX, mouseY);
-        boolean active = hovered || themeMenuOpen;
-        neutralButtonFace(graphics, rect, active, true);
-        roundedFill(graphics, rect.x() + 4, rect.y() + 4, 6, 6, ACCENT);
-        graphics.drawString(this.font, truncate(ZtUi.theme().shortName().getString(), rect.w() - 16),
-                rect.x() + 13, rect.y() + 3, active ? TEXT : TEXT_DIM, false);
-        if (hovered) {
-            tooltip(Component.translatable("gui.z_tweaks.theme.tooltip", ZtUi.theme().displayName()),
-                    (int) mouseX, (int) mouseY);
-        }
-    }
-
-    private List<Integer> themeMenuRows() {
-        // 主题弹层的行是"主题序号 + 固定动作"，跟排序键无关 —— 上一轮批量替换误伤了这一行，已还原
-        List<Integer> rows = new ArrayList<>();
-        // 主题数量由注册表决定：资源包新增一套，这里自动多一行
-        for (int i = 0; i < ThemeRegistry.ids().size(); i++) {
-            rows.add(i);
-        }
-        rows.add(TM_SEP);
-        rows.add(TM_ACCENT);
-        rows.add(TM_RESET);
-        return rows;
-    }
-
-    private int themeMenuContentHeight() {
-        int height = MENU_PAD * 2;
-        for (int key : themeMenuRows()) {
-            height += key == TM_SEP ? layout().menuSepH() : layout().menuRowH();
-        }
-        return height;
-    }
-
-    private int themeMenuMaxScroll() {
-        return Math.max(0, themeMenuContentHeight() - themeMenuRect().h());
-    }
-
-    /** 弹层外框：主题按钮正下方，右侧夹进窗口（两个按钮都在左上角，右边没地方长）。 */
-    private Rect themeMenuRect() {
-        Rect anchor = themeRect();
-        int top = anchor.y() + anchor.h() + 2;
-        int height = Math.min(themeMenuContentHeight(),
-                Math.max(layout().menuRowH() * 2 + MENU_PAD * 2, detailY() - top - 4));
-        int x = Math.min(anchor.x(), Math.max(2, this.width - THEME_MENU_W - 2));
-        return new Rect(x, top, THEME_MENU_W, height);
-    }
-
-    private int themeMenuKeyAt(double mouseX, double mouseY) {
-        Rect menu = themeMenuRect();
-        if (!menu.contains(mouseX, mouseY)) {
-            return TM_NONE;
-        }
-        int contentY = (int) (mouseY - menu.y()) + themeMenuScroll;
-        int y = MENU_PAD;
-        for (int key : themeMenuRows()) {
-            int height = key == TM_SEP ? layout().menuSepH() : layout().menuRowH();
-            if (contentY >= y && contentY < y + height) {
-                return key == TM_SEP ? TM_NONE : key;
-            }
-            y += height;
-        }
-        return TM_NONE;
-    }
-
-    private void drawThemeMenu(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect menu = themeMenuRect();
-        themeMenuScroll = Mth.clamp(themeMenuScroll, 0, themeMenuMaxScroll());
-        popup(graphics, menu.x(), menu.y(), menu.w(), menu.h());
-        graphics.enableScissor(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + menu.h() - 1);
-        boolean inside = menu.contains(mouseX, mouseY);
-        int y = menu.y() + MENU_PAD - themeMenuScroll;
-        for (int key : themeMenuRows()) {
-            int height = key == TM_SEP ? layout().menuSepH() : layout().menuRowH();
-            if (key == TM_SEP) {
-                graphics.fill(menu.x() + 4, y + 1, menu.x() + menu.w() - 4, y + 2, HAIRLINE);
-            } else {
-                boolean hovered = inside && mouseY >= y && mouseY < y + height;
-                if (hovered) {
-                    roundedFill(graphics, menu.x() + 2, y, menu.w() - 4, height, MENU_HOVER);
-                }
-                int textColor = hovered ? TEXT : TEXT_DIM;
-                int textX = menu.x() + 15;
-                if (key >= 0 && key < ThemeRegistry.ids().size()) {
-                    ZtTheme entry = ThemeRegistry.themeAt(key);
-                    // 行内色块：做成"缩小的面板"——面板底 + 底沿强调条 + 描边，比两块纯色方片更好认
-                    roundedFill(graphics, menu.x() + 5, y + 2, 8, 8, entry.panelTop());
-                    roundedFill(graphics, menu.x() + 6, y + 7, 6, 2, entry.accent());
-                    roundedBorder(graphics, menu.x() + 5, y + 2, 8, 8, entry.border());
-                    if (entry.id().equals(ZtUi.theme().id())) {
-                        // 当前项：左边缘一条强调色（勾号字形在 MC 默认字体里不一定有）
-                        graphics.fill(menu.x() + 2, y + 1, menu.x() + 4, y + height - 1, ACCENT);
-                    }
-                } else if (key == TM_ACCENT) {
-                    textColor = accentRowEnabled()
-                            ? (accentEditing ? (pendingAccent() != null ? ACCENT : BAD) : textColor)
-                            : TEXT_MUTED;
-                    textX = menu.x() + 8;
-                } else {
-                    textX = menu.x() + 8;
-                }
-                String label = accentEditing && key == TM_ACCENT ? accentText : themeMenuLabel(key);
-                graphics.drawString(this.font, truncate(label, menu.w() - (textX - menu.x()) - 6),
-                        textX, y + 2, textColor, false);
-            }
-            y += height;
-        }
-        graphics.disableScissor();
-        if (themeMenuScroll > 0) {
-            graphics.fill(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + 3, MENU_SCROLL_HINT);
-        }
-        if (themeMenuScroll < themeMenuMaxScroll()) {
-            graphics.fill(menu.x() + 1, menu.y() + menu.h() - 3,
-                    menu.x() + menu.w() - 1, menu.y() + menu.h() - 1, MENU_SCROLL_HINT);
-        }
-    }
-
-    private String themeMenuLabel(int key) {
-        if (key >= 0 && key < ThemeRegistry.ids().size()) {
-            return ThemeRegistry.displayNameAt(key).getString();
-        }
-        return switch (key) {
-            case TM_ACCENT -> accentEditing
-                    ? I18n.get("gui.z_tweaks.theme.accent_hint")
-                    : I18n.get("gui.z_tweaks.theme.accent");
-            case TM_RESET -> I18n.get("gui.z_tweaks.theme.accent_reset");
-            default -> "";
-        };
-    }
-
-    /** 调色只对声明了 accent_editable 的主题开放（目前只有默认主题，见 ADR-0008 第 2 条）。 */
-    private boolean accentRowEnabled() {
-        return ZtUi.theme().accentEditable();
-    }
-
-    private void clickThemeMenu(int key, int button) {
-        List<String> ids = ThemeRegistry.ids();
-        if (key >= 0 && key < ids.size()) {
-            ZtTheme from = ZtUi.theme();
-            String id = ids.get(key);
-            ZtConfig.THEME.set(id);
-            accentEditing = false;
-            ThemeSpec target = ThemeRegistry.resolve(id);
-            // 180ms 调色板插值；metrics 立刻换成目标，命中用最终几何
-            beginThemeTransition(from, target);
-            ZtConfig.SPEC.save();
-            notify(I18n.get("gui.z_tweaks.theme.applied", target.theme().displayName().getString()));
-            return;
-        }
-        switch (key) {
-            case TM_ACCENT -> {
-                if (!accentRowEnabled()) {
-                    notify(I18n.get("gui.z_tweaks.theme.accent_only_default"));
-                    return;
-                }
-                accentEditing = true;
-                accentCommitted = ZtConfig.THEME_ACCENT.get();
-                accentText = String.format("#%06X", accentCommitted & 0xFFFFFF);
-            }
-            case TM_RESET -> {
-                int factory = ThemeRegistry.defaultTheme().accent() & 0xFFFFFF;
-                ZtConfig.THEME_ACCENT.set(factory);
-                accentEditing = false;
-                ZtUi.refresh();
-                ZtConfig.SPEC.save();
-                notify(I18n.get("gui.z_tweaks.theme.accent_reset_done"));
-            }
-            default -> {
-            }
-        }
-    }
-
-    /** 输入中的强调色：六个十六进制位齐全才给颜色，否则给 null（保持上一次有效值，字标红）。 */
-    @Nullable
-    private Integer pendingAccent() {
-        String hex = accentText.startsWith("#") ? accentText.substring(1) : accentText;
-        if (hex.length() != 6) {
-            return null;
-        }
-        try {
-            return Integer.parseInt(hex, 16);
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    /** 每敲一个字就试着应用一次 —— 这就是"边输边预览"；非法则原样留着、字标红。 */
-    private void previewAccent() {
-        Integer rgb = pendingAccent();
-        if (rgb != null) {
-            ZtConfig.THEME_ACCENT.set(rgb);
-            ZtUi.refresh();
-        }
-    }
-
-    private List<Integer> presetMenuRows() {
-        // 预设弹层的行是"预设序号 + 固定动作"，与排序键无关 —— 批量替换误伤了这一行，已还原
-        List<Integer> rows = new ArrayList<>();
-        for (int i = 0; i < presets.size(); i++) {
-            rows.add(i);
-        }
-        rows.add(PM_SEP);
-        rows.add(PM_SAVE);
-        rows.add(PM_IMPORT);
-        rows.add(PM_EXPORT);
-        return rows;
-    }
-
-    private int presetMenuContentHeight() {
-        int height = MENU_PAD * 2;
-        for (int key : presetMenuRows()) {
-            height += key == PM_SEP ? layout().menuSepH() : layout().menuRowH();
-        }
-        return height;
-    }
-
-    private int presetMenuMaxScroll() {
-        return Math.max(0, presetMenuContentHeight() - presetMenuRect().h());
-    }
-
-    /**
-     * 弹层外框：按钮**正下方**往下长（按钮在左上角，所以不再向上展开），并夹进窗口。
-     * 命名流程开着时让开那一行，预设多了就靠滚（与排序层同一条路子）。
-     */
-    private Rect presetMenuRect() {
-        Rect anchor = namingPreset ? presetNameRect() : presetRect();
-        int top = anchor.y() + anchor.h() + 2;
-        int height = Math.min(presetMenuContentHeight(),
-                Math.max(layout().menuRowH() * 2 + MENU_PAD * 2, detailY() - top - 4));
-        return new Rect(presetRect().x(), top, PRESET_MENU_W, height);
-    }
-
-    /** 鼠标落在弹层里的哪一行；落在内边距 / 分隔条 / 外面返回 {@link #PM_NONE}。 */
-    private int presetMenuKeyAt(double mouseX, double mouseY) {
-        Rect menu = presetMenuRect();
-        if (!menu.contains(mouseX, mouseY)) {
-            return PM_NONE;
-        }
-        int contentY = (int) (mouseY - menu.y()) + presetMenuScroll;
-        int y = MENU_PAD;
-        for (int key : presetMenuRows()) {
-            int height = key == PM_SEP ? layout().menuSepH() : layout().menuRowH();
-            if (contentY >= y && contentY < y + height) {
-                return key == PM_SEP ? PM_NONE : key;
-            }
-            y += height;
-        }
-        return PM_NONE;
-    }
-
-    private void drawPresetMenu(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect menu = presetMenuRect();
-        presetMenuScroll = Mth.clamp(presetMenuScroll, 0, presetMenuMaxScroll());
-        popup(graphics, menu.x(), menu.y(), menu.w(), menu.h());
-        graphics.enableScissor(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + menu.h() - 1);
-        boolean inside = menu.contains(mouseX, mouseY);
-        int hoveredKey = inside ? presetMenuKeyAt(mouseX, mouseY) : PM_NONE;
-        int y = menu.y() + MENU_PAD - presetMenuScroll;
-        for (int key : presetMenuRows()) {
-            int height = key == PM_SEP ? layout().menuSepH() : layout().menuRowH();
-            if (key == PM_SEP) {
-                graphics.fill(menu.x() + 4, y + 1, menu.x() + menu.w() - 4, y + 2, HAIRLINE);
-            } else {
-                boolean hovered = inside && mouseY >= y && mouseY < y + height;
-                if (hovered) {
-                    roundedFill(graphics, menu.x() + 2, y, menu.w() - 4, height, MENU_HOVER);
-                }
-                // 预设行：左键应用、右键删除 —— 与候选行的"右键=卸下"同一族手势
-                graphics.drawString(this.font, truncate(presetMenuLabel(key, hoveredKey), menu.w() - 16),
-                        menu.x() + 8, y + 2, hovered ? TEXT : TEXT_DIM, false);
-            }
-            y += height;
-        }
-        graphics.disableScissor();
-        if (presetMenuScroll > 0) {
-            graphics.fill(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + 3, MENU_SCROLL_HINT);
-        }
-        if (presetMenuScroll < presetMenuMaxScroll()) {
-            graphics.fill(menu.x() + 1, menu.y() + menu.h() - 3,
-                    menu.x() + menu.w() - 1, menu.y() + menu.h() - 1, MENU_SCROLL_HINT);
-        }
-    }
-
-    private String presetMenuLabel(int key, int hoveredKey) {
-        if (key >= 0 && key < presets.size()) {
-            return presets.get(key).name;
-        }
-        return switch (key) {
-            case PM_SAVE -> I18n.get("gui.z_tweaks.refit.preset.save");
-            case PM_IMPORT -> I18n.get("gui.z_tweaks.refit.preset.import");
-            // 导出对着"最近一份应用 / 保存的预设"：悬停行本身就是"导出"这一行，
-            // 用它当目标等于自指（想导出谁就得把指针从谁身上移开）。
-            case PM_EXPORT -> lastPresetName == null
-                    ? I18n.get("gui.z_tweaks.refit.preset.export_hint")
-                    : I18n.get("gui.z_tweaks.refit.preset.export", lastPresetName);
-            default -> "";
-        };
-    }
-
-    /** 命名行：按钮正下方，左边是输入框（布局快照）。 */
-    private Rect presetNameRect() {
-        return layout().presetName();
-    }
-
-    /** 命名行右侧那颗"保存"按钮：回车之外的第二个入口（用户实测后要的）。 */
-    private Rect presetSaveRect() {
-        return layout().presetSave();
-    }
-
-    /** 确认 / 导入预览面板：与弹层同一处起头（左上角往下），玩家点了才动手。 */
-    private Rect presetConfirmRect() {
-        int width = 250;
-        int height = MENU_PAD * 2 + presetConfirmLines().size() * 11 + layout().menuRowH() + 2;
-        int top = presetRect().y() + presetRect().h() + 2;
-        return new Rect(presetRect().x(), Math.min(top, Math.max(2, this.height - height - 4)), width, height);
-    }
-
-    private List<String> presetConfirmLines() {
-        List<String> lines = new ArrayList<>();
-        if (pendingPlan != null) {
-            PresetPlan plan = pendingPlan;
-            lines.add(I18n.get("gui.z_tweaks.refit.preset.apply_title", plan.preset().name));
-            lines.add(I18n.get("gui.z_tweaks.refit.preset.apply_counts",
-                    String.valueOf(plan.installs().size()),
-                    String.valueOf(plan.unloads().size()),
-                    String.valueOf(plan.missing().size())));
-            for (int i = 0; i < Math.min(3, plan.missing().size()); i++) {
-                lines.add("· " + plan.missing().get(i));
-            }
-            if (!plan.enoughSpace()) {
-                lines.add(I18n.get("gui.z_tweaks.refit.preset.no_space"));
-            }
-        } else if (pendingImport != null) {
-            lines.add(I18n.get("gui.z_tweaks.refit.preset.import_title", pendingImport.name));
-            lines.add(I18n.get("gui.z_tweaks.refit.preset.import_counts",
-                    String.valueOf(pendingImport.attachments.size()), pendingImport.gun));
-        }
-        return lines;
-    }
-
-    /** 确认面板里鼠标落在哪一行（0 = 确认，1 = 取消，其它 = 没落在按钮上）。 */
-    private int presetConfirmKeyAt(double mouseX, double mouseY) {
-        Rect panel = presetConfirmRect();
-        if (!panel.contains(mouseX, mouseY)) {
-            return -1;
-        }
-        int rowTop = panel.y() + panel.h() - layout().menuRowH() - 2;
-        if (mouseY < rowTop) {
-            return -1;
-        }
-        return mouseX < panel.x() + panel.w() / 2 ? PC_OK : PC_CANCEL;
-    }
-
-    private void drawPresetConfirm(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect panel = presetConfirmRect();
-        popup(graphics, panel.x(), panel.y(), panel.w(), panel.h());
-        List<String> lines = presetConfirmLines();
-        for (int i = 0; i < lines.size(); i++) {
-            graphics.drawString(this.font, truncate(lines.get(i), panel.w() - 14),
-                    panel.x() + 7, panel.y() + MENU_PAD + i * 11, i == 0 ? TEXT : TEXT_DIM, false);
-        }
-        int rowH = layout().menuRowH();
-        Rect ok = new Rect(panel.x() + 4, panel.y() + panel.h() - rowH - 2,
-                panel.w() / 2 - 6, rowH);
-        Rect cancel = new Rect(panel.x() + panel.w() / 2 + 2, ok.y(), panel.w() / 2 - 6, rowH);
-        boolean okHover = !dragging && ok.contains(mouseX, mouseY);
-        boolean cancelHover = !dragging && cancel.contains(mouseX, mouseY);
-        button(graphics, this.font, ok, I18n.get("gui.z_tweaks.refit.preset.confirm"), okHover, true, true);
-        button(graphics, this.font, cancel, I18n.get("gui.z_tweaks.refit.preset.cancel"), cancelHover, false, true);
-    }
-
-    private void drawSortButton(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect rect = sortRect();
-        boolean hovered = !dragging && rect.contains(mouseX, mouseY);
-        boolean active = hovered || sortMenuOpen;
-        roundedFill(graphics, rect.x(), rect.y(), rect.w(), rect.h(), active ? BADGE_BG_ACTIVE : BADGE_BG);
-        innerBevel(graphics, rect, active);
-        roundedBorder(graphics, rect.x(), rect.y(), rect.w(), rect.h(), active ? WHITE_OVERLAY : HAIRLINE);
-        graphics.drawCenteredString(this.font, truncate(sortLabel(), rect.w() - 6),
-                rect.x() + rect.w() / 2, rect.y() + 2, active ? TEXT : TEXT_DIM);
-        if (hovered) {
-            tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.sort.tooltip")),
-                    (int) mouseX, (int) mouseY);
-        }
-    }
-
-    /**
-     * 排序 / 筛选弹出层。
-     *
-     * <p>画在候选列表之上、最后一层，所以关闭前它会盖住列表下缘 —— 这也是它展开时
-     * 点击必须优先被它吃掉的原因（见 {@code mouseClicked}）。</p>
-     */
-    private void drawSortMenu(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect menu = sortMenuRect();
-        sortMenuScroll = Mth.clamp(sortMenuScroll, 0, sortMenuMaxScroll());
-        popup(graphics, menu.x(), menu.y(), menu.w(), menu.h());
-        // 内容可能高过视口（见 sortMenuRect），超出部分一律裁掉，而不是画到面板外面去
-        graphics.enableScissor(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + menu.h() - 1);
-        boolean inside = menu.contains(mouseX, mouseY);
-        int y = menu.y() + MENU_PAD - sortMenuScroll;
-        for (SortKey key : SORT_MENU_ROWS) {
-            int height = key.code() == MENU_SEP ? layout().menuSepH() : layout().menuRowH();
-            if (key.code() == MENU_SEP) {
-                graphics.fill(menu.x() + 4, y + 1, menu.x() + menu.w() - 4, y + 2, HAIRLINE);
-            } else {
-                boolean hovered = inside && mouseY >= y && mouseY < y + height;
-                // 不可用的行（没选参数时的筛选开关）画得更暗，但保留位置，避免展开高度跳变
-                boolean usable = key.code() != MENU_FILTER || filterAvailable();
-                boolean selected = isSortKeyActive(key);
-                int color = selected ? ACCENT : (hovered ? TEXT : TEXT_DIM);
-                if (hovered && usable) {
-                    roundedFill(graphics, menu.x() + 2, y, menu.w() - 4, height, MENU_HOVER);
-                }
-                graphics.drawString(this.font, truncate(sortMenuLabel(key), menu.w() - 22),
-                        menu.x() + 8, y + 2, usable ? color : TEXT_MUTED, false);
-                if (selected) {
-                    graphics.drawString(this.font, "•", menu.x() + menu.w() - 10, y + 2, ACCENT, false);
-                }
-            }
-            y += height;
-        }
-        graphics.disableScissor();
-        // 上/下沿还有没露出来的行时压一条暗条当提示。刻意不用箭头字形——不押注默认字体里有没有那个码位。
-        if (sortMenuScroll > 0) {
-            graphics.fill(menu.x() + 1, menu.y() + 1, menu.x() + menu.w() - 1, menu.y() + 3, MENU_SCROLL_HINT);
-        }
-        if (sortMenuScroll < sortMenuMaxScroll()) {
-            graphics.fill(menu.x() + 1, menu.y() + menu.h() - 3, menu.x() + menu.w() - 1, menu.y() + menu.h() - 1, MENU_SCROLL_HINT);
-        }
-    }
-
-    /**
-     * 把"鼠标正悬停的那一行"交给 {@link VirtualAssembly}：下一帧渲染管线就用克隆件作画
-     * （手部渲染在 GUI 之前，故有 1 帧延迟，肉眼无感）。
-     *
-     * <p>刻意只驱动 3D 预览、<b>不动 {@code selected}</b>：否则鼠标从列表划向安装按钮的途中
-     * 会把待安装目标一并改掉，容易装错件。详情条是另一条线：它由 {@link #previewCandidate()}
-     * 驱动（悬停优先、移出回到 {@code selected}），见 {@link #refreshPreview()}。</p>
-     */
-    private void syncPreview() {
-        AttachmentType type = RefitTransform.getCurrentTransformType();
-        // 不可安装的件不虚拟装配：3D 讲的是"装上之后那把枪"，而那个组合不可能存在
-        // （与 #9 拒绝"一把不存在的枪配一组真实的数"同一条理由）。
-        if (hoveredRow < 0 || hoveredRow >= candidates.size() || type == AttachmentType.NONE
-                || candidates.get(hoveredRow).allow() != AllowState.OK) {
-            VirtualAssembly.clear();
-            return;
-        }
-        VirtualAssembly.setPreview(type, candidates.get(hoveredRow).stack());
-    }
-
-    private void drawDetail(GuiGraphics graphics, int mouseX, int mouseY) {
-        Rect detail = layout().detail();
-        int x = detail.x();
-        int width = detail.w();
-        int y = detail.y();
-        int height = detail.h();
-        panel(graphics, x, y, width, height);
-        // 左侧一道强调色竖条，把"这里是当前查看的配件"点明
-        graphics.fill(x, y + 1, x + 2, y + height - 1, ACCENT);
-
-        int leftWidth = detailLeftWidth();
-
-        if (!candidates.isEmpty()) {
-            drawAttachmentInfo(graphics, x, y, leftWidth);
-        } else if (RefitTransform.getCurrentTransformType() == AttachmentType.NONE) {
-            // 概览态没有候选配件可讲，整条详情条拿来放枪械参数
-            drawGunInfo(graphics, x, y, width, mouseX, mouseY);
-        }
-
-        // Pros/Cons 两栏：不写"优点 N / 缺点 N"标题，靠栏色（绿/红）与条目前缀区分；
-        // 省下的标题行高度直接换成多显示一条条目。列位一律取 detailColumnLeft（几何只有那一处）。
-        int columnX = detailColumnLeft(0);
-        int columnWidth = detailColumnWidth();
-        int entryTop = y + 5;
-        // 条目数按按钮位置反推，避免最后一行压到按钮上（按钮挪了这里自动跟着变）
-        int entryLimit = Math.max(1, (installRect().y() - 2 - entryTop) / 10);
-        // 栏间软引导线：只画到按钮上方，避免从"安装 / 卸下"中间穿过去。
-        // 概览态的信息卡是另一套三等分（见 drawGunInfo），这里只处理"选中槽位"的三栏。
-        if (RefitTransform.getCurrentTransformType() != AttachmentType.NONE) {
-            int guideBottom = installRect().y() - 4;
-            int leftSep = detailLeft() + leftWidth + DETAIL_LEFT_GAP / 2;
-            graphics.fill(leftSep, y + 4, leftSep + 1, guideBottom, DIVIDER_SOFT);
-            for (int i = 0; i < 2; i++) {
-                int sep = detailColumnLeft(i) + columnWidth + DETAIL_COLUMN_GAP / 2;
-                graphics.fill(sep, y + 4, sep + 1, guideBottom, DIVIDER_SOFT);
-            }
-        }
-        drawPropertyColumn(graphics, columnX, columnWidth, entryTop, entryLimit, pros, GOOD);
-        drawPropertyColumn(graphics, detailColumnLeft(1), columnWidth, entryTop, entryLimit, cons, BAD);
-        drawParamChanges(graphics, detailColumnLeft(2), columnWidth, entryTop, entryLimit);
-
-        Rect installRect = installRect();
-        Rect unloadRect = unloadRect();
-        // 能装 = 能装得到 + 兼容。只看"拥有"会让不可安装的行亮着按钮，点下去服务端两份包都静默拒绝，
-        // 而客户端已经放过安装音效、弹过「已安装」—— 界面说装上了，枪上其实什么都没有。
-        boolean installEnabled = selectedInstallable() && selectedAllowState() == AllowState.OK;
-        // 概览态不画这两个按钮：没有选中槽位，它们永远处于禁用态，
-        // 只会占着参数卡右下的空间。安装/卸载的提示也只跟按钮走。
-        if (RefitTransform.getCurrentTransformType() != AttachmentType.NONE) {
-            boolean unloadEnabled = canUnload();
-            button(graphics, this.font, installRect, I18n.get("gui.z_tweaks.refit.install"),
-                    installRect.contains(mouseX, mouseY) && !dragging, true, installEnabled);
-            button(graphics, this.font, unloadRect, I18n.get("gui.z_tweaks.refit.unload"),
-                    unloadRect.contains(mouseX, mouseY) && !dragging, false, unloadEnabled);
-            // 不可用时把原因说清楚：悬停给提示，而不是点了没反应
-            if (!dragging && installRect.contains(mouseX, mouseY) && !installEnabled) {
-                // 禁用原因分两种：不可安装说"为什么装不上"，没带在身上说"缺件"
-                String blocked = blockedKey(selectedAllowState());
-                tooltip(Component.literal(
-                                I18n.get(blocked != null ? blocked : "gui.z_tweaks.refit.msg.not_owned")),
-                        (int) mouseX, (int) mouseY);
-            }
-            if (!dragging && unloadRect.contains(mouseX, mouseY) && !unloadEnabled) {
-                // 禁用原因分两种："选中的槽位是空的"与槽位不支持，提示文案不能混用
-                tooltip(Component.literal(I18n.get("gui.z_tweaks.refit.msg.nothing_to_unload")),
-                        (int) mouseX, (int) mouseY);
-            }
-        }
-    }
-
-    /** 一栏属性：只有条目 + 色标，无标题、无分隔线。{@code limit} 由调用方按可用高度算出。 */
-    private void drawPropertyColumn(GuiGraphics graphics, int x, int width, int entryTop,
-                                    int limit, List<String> entries, int color) {
-        for (int i = 0; i < entries.size() && i < limit; i++) {
-            int rowY = entryTop + i * 10;
-            graphics.fill(x + 1, rowY + 3, x + 3, rowY + 5, color);
-            graphics.drawString(this.font, truncate(entries.get(i), width - 9), x + 7, rowY, color, false);
-        }
-    }
-
-    /** 当前选中的候选；列表为空时给 null。选中下标越界时钳到最后一项（与各处绘制一致）。 */
-    @Nullable
-    private Candidate selectedCandidate() {
-        return candidates.isEmpty() ? null : candidates.get(Math.min(selected, candidates.size() - 1));
-    }
-
-    /** 当前选中候选的兼容档；没有选中项时当作"能装"，让不做额外拦截的调用点保持原行为。 */
-    private AllowState selectedAllowState() {
-        Candidate c = selectedCandidate();
-        return c == null ? AllowState.OK : c.allow();
-    }
-
-    /** 不可安装的角标 / 提示文案 key；能装时为 null。三处（行内角标、标题行、空列表）共用同一串字。 */
-    @Nullable
-    private static String blockedKey(AllowState allow) {
-        return switch (allow) {
-            case OK -> null;
-            case NOT_LISTED -> "gui.z_tweaks.refit.blocked.this";
-            case NO_WHITELIST -> "gui.z_tweaks.refit.blocked.slot";
-        };
-    }
-
-    /**
-     * 选中的候选现在能不能装：在背包里（TACZ 的包按槽位取件），或者「随意配件」生效
-     * （那走 addon 自己的包，只带配件 id，不需要实物）。按钮的启用状态据此定。
-     */
-    private boolean selectedInstallable() {
-        Candidate c = selectedCandidate();
-        return c != null && (c.invSlot() >= 0 || liberateActive());
-    }
-
-    /** 「随意配件」是否正生效。没有玩家 / 桥不可用一律 false（照旧走 TACZ 那条路）。 */
-    private boolean liberateActive() {
-        return LiberateBridge.isActive(getMinecraft().player);
-    }
-
-    /** 当前槽位是否有可卸下的配件。概览态或空槽一律禁用卸载按钮。 */
-    private boolean canUnload() {
-        AttachmentType type = RefitTransform.getCurrentTransformType();
-        if (type == AttachmentType.NONE) {
-            return false;
-        }
-        ItemStack gun = gunStack();
-        IGun iGun = IGun.getIGunOrNull(gun);
-        return iGun != null && !iGun.getAttachment(gun, type).isEmpty();
-    }
-
-    /**
-     * 左上角浮层：诊断 HUD（默认关，见 {@link ZtConfig#DEBUG_HUD}）+ 操作反馈弹条。
-     * 弹条是给玩家看的正常反馈，不受调试开关影响。
-     */
     private void drawOverlay(GuiGraphics graphics) {
         if (ZtConfig.DEBUG_HUD.get()) {
             List<String> lines = debugLines();
@@ -2380,22 +3508,19 @@ public class ZtRefitScreen extends GunRefitScreen {
             for (String text : lines) {
                 widest = Math.max(widest, this.font.width(text));
             }
-            // 诊断文字直接盖在世界上会糊成一片，垫一层半透明底衬
-            roundedFill(graphics, layout().pad() - 3, 4, widest + 8, lines.size() * 10 + 6, HUD_BG);
-            roundedBorder(graphics, layout().pad() - 3, 4, widest + 8, lines.size() * 10 + 6, HAIRLINE);
-            int y = 8;
+            int x = layout().pad();
+            int y0 = 24;
+            roundedFill(graphics, x - 3, y0, widest + 8, lines.size() * 10 + 6, HUD_BG);
+            roundedBorder(graphics, x - 3, y0, widest + 8, lines.size() * 10 + 6, HAIRLINE);
+            int y = y0 + 4;
             for (String text : lines) {
-                graphics.drawString(this.font, text, layout().pad(), y, HUD_TEXT, true);
+                graphics.drawString(this.font, text, x, y, HUD_TEXT, true);
                 y += 10;
             }
         }
         drawToast(graphics);
     }
 
-    /**
-     * 操作反馈弹条：贴在详情条正上方居中，最后 0.6 秒淡出。
-     * 比"左上角一行会突然消失的字"更像正经反馈，也不挡枪。
-     */
     private void drawToast(GuiGraphics graphics) {
         long remaining = popupUntil - System.currentTimeMillis();
         if (popup.isEmpty() || remaining <= 0) {
@@ -2407,20 +3532,29 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
         int w = this.font.width(popup) + 18;
         int h = 14;
-        // 右上角：原先贴在详情条上方会压住枪身，顶部居中又会和主题弹层抢位置
-        int x = this.width - w - 8;
+        int x = this.width - w - 6;
         int y = 4;
-        // 投影跟着弹条一起淡出（直接复用 alpha，避免最后一帧"影子先没"）
         roundedFill(graphics, x + 2, y + 3, w, h, (alpha * 0x30 / 255) << 24);
         roundedFill(graphics, x, y, w, h, ZtTheme.withAlpha(TOAST_BG, alpha));
-        // 上沿一点受光面，弹条不再是一块死板的深色方块（左侧强调条从 x+3 起，不会盖住）
         graphics.fill(x + 3, y + 1, x + w - 1, y + 2, ZtTheme.withAlpha(0xFFFFFF, alpha * 0x16 / 255));
         roundedBorder(graphics, x, y, w, h, ZtTheme.withAlpha(TOAST_EDGE, alpha));
         graphics.fill(x + 1, y + 1, x + 3, y + h - 1, ZtTheme.withAlpha(ACCENT, alpha));
         graphics.drawCenteredString(this.font, popup, x + w / 2 + 1, y + 3, ZtTheme.withAlpha(ACCENT_LIGHT, alpha));
     }
 
-    /** 诊断 HUD 用：随意配件那条桥的状态（没装 addon / 装了但接不上 / 生效中 / 未生效）。 */
+    private void tooltip(Component text, int x, int y) {
+        pendingTooltip = text;
+        tooltipX = x;
+        tooltipY = y;
+    }
+
+    private void flushTooltip(GuiGraphics graphics) {
+        if (pendingTooltip != null) {
+            graphics.renderTooltip(this.font, pendingTooltip, tooltipX, tooltipY);
+            pendingTooltip = null;
+        }
+    }
+
     private String liberateState() {
         if (!LiberateBridge.addonPresent()) {
             return I18n.get("gui.z_tweaks.refit.hud.liberate.off");
@@ -2428,18 +3562,23 @@ public class ZtRefitScreen extends GunRefitScreen {
         if (!LiberateBridge.ready()) {
             return I18n.get("gui.z_tweaks.refit.hud.liberate.unbridged");
         }
-        return I18n.get(LiberateBridge.isActive(getMinecraft().player)
-                ? "gui.z_tweaks.refit.hud.liberate.on"
-                : "gui.z_tweaks.refit.hud.liberate.off");
+        if (LiberateBridge.isActive(getMinecraft().player)) {
+            return I18n.get(LiberateBridge.isUnlockMode()
+                    ? "gui.z_tweaks.refit.hud.liberate.unlock"
+                    : "gui.z_tweaks.refit.hud.liberate.on");
+        }
+        if (LiberateBridge.externalReady()) {
+            return I18n.get("gui.z_tweaks.refit.hud.liberate.external");
+        }
+        return I18n.get("gui.z_tweaks.refit.hud.liberate.off");
     }
 
-    /** 诊断 HUD 的每一行：mixin 是否注入、相机读数、取景进度、字体与按键速查。 */
     private List<String> debugLines() {
         int hits = OrbitCamera.applyCount();
         List<String> lines = new ArrayList<>();
         lines.add(I18n.get("gui.z_tweaks.refit.title"));
         lines.add(I18n.get("gui.z_tweaks.refit.hud.slot",
-                slotName(RefitTransform.getCurrentTransformType()), candidates.size(), selected)
+                slotName(activeSlot), candidates.size(), selected)
                 + "  gui=" + this.width + "x" + this.height);
         lines.add(I18n.get("gui.z_tweaks.refit.hud.camera",
                 I18n.get(OrbitCamera.enabled()
@@ -2447,7 +3586,6 @@ public class ZtRefitScreen extends GunRefitScreen {
                         : "gui.z_tweaks.refit.hud.camera.off"),
                 fmt(OrbitCamera.yaw()), fmt(OrbitCamera.roll()), fmt(OrbitCamera.zoom()),
                 fmt(OrbitCamera.offsetX()), fmt(OrbitCamera.offsetY())));
-        // 枢轴读数：pivot_source / pivot_offset_y 改完看不到实际值等于盲调
         lines.add(I18n.get("gui.z_tweaks.refit.hud.pivot", ZtConfig.PIVOT_SOURCE.get(),
                 fmt(OrbitCamera.lastPivotX()), fmt(OrbitCamera.lastPivotY())));
         lines.add(I18n.get(hits > 0
@@ -2455,201 +3593,297 @@ public class ZtRefitScreen extends GunRefitScreen {
                 : "gui.z_tweaks.refit.hud.mixin.miss", hits));
         lines.add(I18n.get("gui.z_tweaks.refit.hud.virtual",
                 VirtualAssembly.hits(), VirtualAssembly.builds(), VirtualAssembly.previewName()));
-        lines.add(I18n.get("gui.z_tweaks.refit.hud.refit",
-                fmt(RefitTransform.getOpeningProgress()), fmt(RefitTransform.getTransformProgress())));
-        // 随意配件（TACZ Addon）那条桥的状态：断了就照旧发 TACZ 的包，装件会静默无效（issue #18）
         lines.add(I18n.get("gui.z_tweaks.refit.hud.liberate", liberateState()));
-        lines.add(I18n.get("gui.z_tweaks.refit.hud.mode", ZtConfig.PROS_CONS_MODE.get()));
-        lines.add(I18n.get("gui.z_tweaks.refit.hud.font"));
-        lines.add(I18n.get("gui.z_tweaks.refit.hud.help"));
+        lines.add("TACZ 1.2.0 compat: " + (Tacz120Compat.isAvailable() ? "OK" : "1.1.x"));
         return lines;
     }
 
-    // ---------------------------------------------------------------- 交互
+    // ---------------------------------------------------------------- 输入交互
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        // 先让 TACZ 的镭射调色滑条有机会吃掉这次点击
+        // 点击输入框之外区域时自动释放焦点，避免搜索框或预设名输入框长期抢占 1-6 / R / U 快捷键
+        if (searchBox != null && searchBox.isFocused()
+                && (!candidateListVisible() || !animatedSearchRect().contains(mouseX, mouseY))) {
+            searchBox.setFocused(false);
+        }
+        if (presetNameBox != null && presetNameBox.isFocused()
+                && (!presetMenuOpen || !presetManagerInputRect().contains(mouseX, mouseY))) {
+            presetNameBox.setFocused(false);
+        }
         if (super.mouseClicked(mouseX, mouseY, button)) {
             return true;
         }
-        // 命名行里的"保存"按钮（点到名字输入框里的那一下，上一行已经交给输入框自己处理了）
-        if (namingPreset && presetSaveRect().contains(mouseX, mouseY)) {
-            saveCurrentAsPreset();
+        if (presetMenuOpen) {
+            Rect panel = presetManagerRect();
+            if (presetManagerCloseRect().contains(mouseX, mouseY)) {
+                closePresetMenu();
+                return true;
+            }
+            if (pendingPlan != null || pendingImport != null) {
+                if (inlineConfirmOkRect(panel).contains(mouseX, mouseY)) {
+                    clickPresetConfirm(PC_OK);
+                    return true;
+                }
+                if (inlineConfirmCancelRect(panel).contains(mouseX, mouseY)) {
+                    clickPresetConfirm(PC_CANCEL);
+                    return true;
+                }
+                if (panel.contains(mouseX, mouseY)) {
+                    return true;
+                }
+                pendingPlan = null;
+                pendingImport = null;
+                closePresetMenu();
+                return true;
+            }
+            if (panel.contains(mouseX, mouseY)) {
+                if (presetNameBox != null && presetManagerInputRect().contains(mouseX, mouseY)) {
+                    this.setFocused(presetNameBox);
+                    presetNameBox.setFocused(true);
+                    return true;
+                }
+                if (presetManagerSaveRect().contains(mouseX, mouseY)) {
+                    saveCurrentAsPreset();
+                    return true;
+                }
+                if (presetManagerImportRect().contains(mouseX, mouseY)) {
+                    importFromClipboard();
+                    return true;
+                }
+                if (presetStripAllRect().contains(mouseX, mouseY)) {
+                    stripAllAttachments();
+                    return true;
+                }
+                Rect listArea = presetListAreaRect();
+                if (listArea.contains(mouseX, mouseY)) {
+                    for (int i = 0; i < presetViews.size(); i++) {
+                        int ry = listArea.y() + i * PRESET_ROW_H - presetMenuScroll;
+                        Rect row = new Rect(listArea.x() + 1, ry + 1, listArea.w() - 5, PRESET_ROW_H - 2);
+                        if (!row.contains(mouseX, mouseY)) {
+                            continue;
+                        }
+                        PresetView pv = presetViews.get(i);
+                        if (presetRowApplyRect(row).contains(mouseX, mouseY)) {
+                            applyOrConfirmPreset(pv.preset());
+                            return true;
+                        }
+                        if (presetRowCopyRect(row).contains(mouseX, mouseY)) {
+                            exportPreset(pv.preset());
+                            return true;
+                        }
+                        if (presetRowDeleteRect(row).contains(mouseX, mouseY)) {
+                            handleDeletePresetClick(pv.preset());
+                            return true;
+                        }
+                        // 点击卡片主体：一键填入名字便于快速覆盖；左键双击直接应用预设
+                        long nowMs = Util.getMillis();
+                        boolean dbl = button == 0 && i == lastPresetClickIndex
+                                && (nowMs - lastPresetClickTime) < DOUBLE_CLICK_MS;
+                        lastPresetClickTime = nowMs;
+                        lastPresetClickIndex = i;
+                        presetName = pv.preset().name;
+                        if (presetNameBox != null) {
+                            presetNameBox.setValue(presetName);
+                        }
+                        if (dbl) {
+                            lastPresetClickIndex = -1;
+                            applyOrConfirmPreset(pv.preset());
+                        }
+                        return true;
+                    }
+                }
+                return true;
+            }
+            if (presetRect().contains(mouseX, mouseY)) {
+                closePresetMenu();
+                return true;
+            }
+            closePresetMenu();
             return true;
         }
-        // 预设这一族画在其它一切之上，所以它们的命中判定排在最前（与绘制顺序相反）
         if (pendingPlan != null || pendingImport != null) {
             int row = presetConfirmKeyAt(mouseX, mouseY);
             if (row >= 0) {
                 clickPresetConfirm(row);
             }
-            // 点别处不收起：这是个需要玩家明确回答的询问
-            return true;
-        }
-        if (presetMenuOpen) {
-            if (presetMenuRect().contains(mouseX, mouseY)) {
-                int key = presetMenuKeyAt(mouseX, mouseY);
-                if (key != PM_NONE) {
-                    clickPresetMenu(key, button);
-                }
-                return true;
-            }
-            // 点别处 = 收起（顺带把没写完的名字放弃掉）
-            closePresetMenu();
             return true;
         }
         if (presetRect().contains(mouseX, mouseY)) {
-            themeMenuOpen = false;
-            accentEditing = false;
             openPresetMenu();
             return true;
         }
-        if (themeRect().contains(mouseX, mouseY)) {
-            themeMenuOpen = !themeMenuOpen;
-            themeMenuScroll = 0;
-            if (themeMenuOpen) {
-                closePresetMenu();
-            } else {
-                accentEditing = false;
-            }
+        if (settingsRect().contains(mouseX, mouseY)) {
+            closePresetMenu();
+            getMinecraft().setScreen(new ZtConfigScreen(this));
             return true;
         }
-        // 主题弹层：点一次**不关**（方便连着比几套），只有点到行上才生效
-        if (themeMenuOpen && themeMenuRect().contains(mouseX, mouseY)) {
-            int key = themeMenuKeyAt(mouseX, mouseY);
-            if (key != TM_NONE) {
-                clickThemeMenu(key, button);
-            }
-            return true;
-        }
-        // 点别处 = 收起。这一下照样吃掉，不穿透给下面的列表
-        if (themeMenuOpen || accentEditing) {
-            themeMenuOpen = false;
-            accentEditing = false;
-            return true;
-        }
-        // 中键：复位相机，与 R 键走同一条路径（MC 的 button 从 0 起算，故中键是 2）
+        // 中键平滑复位相机
         if (button == 2) {
-            OrbitCamera.reset();
+            OrbitCamera.smoothReset();
             return true;
         }
-        // 槽位条（几何与绘制同源：slotRect）：左键=选中该槽位；右键双击=卸下该槽位上的配件。
-        // 第一次右键只选中，第二次（250ms 内同一槽位）才卸下；右键在这里早退，不会去拖相机。
-        List<AttachmentType> types = slotTypes();
-        for (int i = 0; i < types.size(); i++) {
-            if (slotRect(i).contains(mouseX, mouseY)) {
-                if (button == 1) {
-                    long now = Util.getMillis();
-                    boolean doubleClick = i == lastSlotClickIndex
-                            && lastSlotClickButton == 1
-                            && now - lastSlotClickTime < DOUBLE_CLICK_MS;
-                    lastSlotClickTime = now;
-                    lastSlotClickIndex = i;
-                    lastSlotClickButton = 1;
-                    if (doubleClick) {
-                        lastSlotClickIndex = -1;
-                        unloadSlot(types.get(i));
-                    } else {
-                        selectSlot(types.get(i));
-                    }
-                } else {
-                    selectSlot(types.get(i));
-                }
-                return true;
-            }
+        // 右下「复位视角」按钮
+        if (OrbitCamera.isDisplaced() && resetViewButtonRect.contains(mouseX, mouseY)) {
+            OrbitCamera.smoothReset();
+            return true;
         }
-        // 排序 / 筛选弹出层：它盖在候选列表之上，所以判定必须排在列表行之前 —— 否则点弹出层里
-        // 的一行会顺带把底下那行的配件选中、甚至触发双击装上。
+        // 属性面板收起/展开拉手（190ms 平滑横向缩入左边缘，保持上下高度不变）
+        if (statCollapseButtonRect().contains(mouseX, mouseY)) {
+            startStatAnim(!statsCollapsed);
+            return true;
+        }
+        if (!statsCollapsed && statAnimValue > 0.5f && fireModeButtonRect.contains(mouseX, mouseY)) {
+            LocalPlayer player = getMinecraft().player;
+            if (player != null && !player.isSpectator() && IGun.mainHandHoldGun(player)) {
+                IClientPlayerGunOperator.fromLocalPlayer(player).fireSelect();
+                this.gunInfoId = null;
+                this.deltaGunId = null;
+            }
+            return true;
+        }
+        // 排序弹层（在右侧抽屉之上）
         if (sortMenuOpen) {
             if (candidateListVisible() && sortMenuRect().contains(mouseX, mouseY)) {
-                // 落在分隔条或内边距上也算"点在弹层里"：吃掉这一下，但既不做事也不收起 ——
-                // 否则想点某一行、手抖偏到分隔条上就把整个弹层关了。
                 SortKey key = sortMenuKeyAt(mouseX, mouseY);
                 if (key.code() != MENU_NONE) {
                     clickSortMenu(key);
                 }
                 return true;
             }
-            // 点别处 = 收起。这一下照样吃掉：不穿透给下面的列表，避免"想关菜单却装了个配件"。
             sortMenuOpen = false;
             return true;
         }
-        // 候选列表（几何与绘制同源：rowRect）。概览态框不画，点击自然也不该命中
-        if (candidateListVisible()) {
-            Rect list = listRect();
+        // 右侧抽屉：关闭按钮 / 增高架 / 变体 / 候选行 / 搜索框 / 排序 / 安装 / 卸下
+        if (candidateListVisible() && drawerAnimValue > 0.5f) {
+            AttachmentType activeType = activeSlot;
+            if (drawerCloseRect().contains(mouseX, mouseY)) {
+                selectSlot(activeType);
+                return true;
+            }
+            int dx = drawerOffsetX();
+            LocalPlayer player = getMinecraft().player;
+            if (player != null) {
+                for (PillHit hit : adapterHits) {
+                    Rect baseR = hit.rect();
+                    Rect hitRect = new Rect(baseR.x() + dx, baseR.y(), baseR.w(), baseR.h());
+                    if (hitRect.contains(mouseX, mouseY)) {
+                        Tacz120Compat.AdapterOption opt = adapterOptions.get(hit.index());
+                        if (opt.enabled()) {
+                            Tacz120Compat.applySlotAdapter(player.getInventory().selected, activeType, opt.id());
+                            notify(I18n.get("gui.z_tweaks.refit.msg.adapter_applied", opt.name()));
+                        } else if (opt.disabledReason() != null) {
+                            notify(opt.disabledReason());
+                        }
+                        return true;
+                    }
+                }
+                for (PillHit hit : variantHits) {
+                    Rect baseR = hit.rect();
+                    Rect hitRect = new Rect(baseR.x() + dx, baseR.y(), baseR.w(), baseR.h());
+                    if (hitRect.contains(mouseX, mouseY)) {
+                        Tacz120Compat.VariantOption opt = variantOptions.get(hit.index());
+                        Tacz120Compat.applyVariant(player.getInventory().selected, activeType, opt.id());
+                        notify(I18n.get("gui.z_tweaks.refit.msg.variant_applied", opt.name()));
+                        return true;
+                    }
+                }
+            }
+            Rect list = animatedListRect();
             int rows = visibleRows();
             for (int i = 0; i < rows && scroll + i < candidates.size(); i++) {
                 if (rowRect(list, i).contains(mouseX, mouseY)) {
                     int index = scroll + i;
-                    // 双击手势：左键双击=装上这一件；右键双击=卸下当前槽位（issue #19）。
-                    // 判定照抄 MC 原生 AbstractContainerScreen（本界面继承的是 Screen，拿不到那份实现）。
-                    // 记的是候选下标而不是屏幕行号：两击之间滚一下滚轮，行号就漂移了。
                     long now = Util.getMillis();
                     boolean doubleClick = index == lastRowClickIndex
-                            && button == lastRowClickButton && now - lastRowClickTime < DOUBLE_CLICK_MS;
+                            && button == lastRowClickButton
+                            && now - lastRowClickTime < DOUBLE_CLICK_MS;
                     lastRowClickTime = now;
                     lastRowClickIndex = index;
                     lastRowClickButton = button;
                     selected = index;
                     samplesDirty = true;
                     if (doubleClick) {
-                        // 操作完立刻作废，否则第三击又会被当成一次双击
                         lastRowClickIndex = -1;
                         if (button == 0) {
                             installSelected();
                         } else if (button == 1) {
-                            unloadSlot(RefitTransform.getCurrentTransformType());
+                            unloadSlot(activeType);
                         }
                     }
                     return true;
                 }
             }
+            if (searchBox != null && animatedSearchRect().contains(mouseX, mouseY)) {
+                this.setFocused(searchBox);
+                searchBox.setFocused(true);
+                return true;
+            }
+            if (animatedSortRect().contains(mouseX, mouseY)) {
+                sortMenuOpen = !sortMenuOpen;
+                sortMenuScroll = 0;
+                return true;
+            }
+            if (animatedInstallRect().contains(mouseX, mouseY)) {
+                installSelected();
+                return true;
+            }
+            if (animatedUnloadRect().contains(mouseX, mouseY)) {
+                unloadCurrent();
+                return true;
+            }
+            if (list.contains(mouseX, mouseY)) {
+                return true;
+            }
         }
-        // 排序按钮：与搜索框同一行，只在候选框可见时存在（几何与绘制同源：sortRect）。
-        // 点它只负责开合弹出层 —— 排序键、方向、筛选全在那层里选，按钮不再循环切换。
-        if (candidateListVisible() && sortRect().contains(mouseX, mouseY)) {
-            sortMenuOpen = !sortMenuOpen;
-            sortMenuScroll = 0;   // 每次展开都从顶上开始，不记住上次滚到哪
+        // 环绕 3D 枪身的塔科夫浮动挂点方格（与悬停共用完全一致的热区）
+        for (CalloutNode node : calloutNodes) {
+            if (calloutHitRect(node).contains(mouseX, mouseY)) {
+                AttachmentType type = node.type();
+                if (button == 1) {
+                    long now = Util.getMillis();
+                    boolean doubleClick = type == lastSlotClickType
+                            && lastSlotClickButton == 1
+                            && now - lastSlotClickTime < DOUBLE_CLICK_MS;
+                    lastSlotClickTime = now;
+                    lastSlotClickType = type;
+                    lastSlotClickButton = 1;
+                    if (doubleClick) {
+                        lastSlotClickType = null;
+                        unloadSlot(type);
+                    } else {
+                        selectSlot(type);
+                    }
+                } else {
+                    selectSlot(type);
+                }
+                return true;
+            }
+        }
+        // 属性面板区域吞掉点击（不误拖相机）
+        if (!statsCollapsed && statAnimValue > 0.5f && activeStatPanelRect().contains(mouseX, mouseY)) {
             return true;
         }
-        // 详情条按钮
-        if (installRect().contains(mouseX, mouseY)) {
-            installSelected();
-            return true;
+        // 其余空白：仅在概览态拖拽 3D 轨道相机（选槽特写态锁定固定特写视角，不误拖跑偏）
+        if (!OrbitCamera.isCloseupLocked()) {
+            dragging = true;
+            dragButton = button;
         }
-        if (unloadRect().contains(mouseX, mouseY)) {
-            unloadCurrent();
-            return true;
-        }
-        // 其余空白：左键=绕武器原点旋转，右键=纯平移
-        dragging = true;
-        dragButton = button;
         return true;
     }
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
-        // 拖滑条时不能同时转相机
         if (super.mouseDragged(mouseX, mouseY, button, dragX, dragY)) {
             return true;
         }
-        if (dragging) {
-            // 按"屏幕宽/高占比"换算，手感与 GUI scale 无关
+        if (dragging && !OrbitCamera.isCloseupLocked()) {
             double fx = dragX / (double) this.width;
             double fy = dragY / (double) this.height;
             if (dragButton == 1) {
-                // 右键：只平移，不旋转。第一参数=左右（1 屏宽 = pan_speed 格，鼠标往右武器往右），
-                // 第二参数=上下（屏幕 Y 向下、视图空间 Y 向上，所以取负）
                 float pan = ZtConfig.PAN_SPEED.get().floatValue();
                 OrbitCamera.pan((float) fx * pan, (float) -fy * pan);
             } else {
-                // 左键：上下拖 = roll，绕枪械自身长轴（模型 Z 轴）滚转；
-                // 左右拖 = yaw，绕竖直轴环绕。两个自由度已足以到达任意姿态，故不再设"点头"。
-                //
-                // 手感语义按 issue #19 反了一档：鼠标拖动方向 = 枪自身转动的方向，
-                // 而不是"拖动相机看枪的另一面"。左右拖 = yaw，上下拖 = roll；
-                // 两个符号都在这里，觉得又反了只改这一处。
                 OrbitCamera.rotateRoll((float) (fy * ZtConfig.ROLL_SPEED.get()));
                 OrbitCamera.rotateY((float) (-fx * ZtConfig.YAW_SPEED.get()));
             }
@@ -2667,148 +3901,137 @@ public class ZtRefitScreen extends GunRefitScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
-        // 预设弹层同理：指针落在它上面就滚它自己
-        if (presetMenuOpen && presetMenuRect().contains(mouseX, mouseY)) {
-            presetMenuScroll = Mth.clamp(presetMenuScroll - (int) Math.signum(delta) * layout().menuRowH(),
-                    0, presetMenuMaxScroll());
+        if (presetMenuOpen && presetManagerRect().contains(mouseX, mouseY)) {
+            presetMenuScroll = Mth.clamp(presetMenuScroll - (int) Math.signum(delta) * 18,
+                    0, presetListMaxScroll());
             return true;
         }
-        // 主题弹层同理
-        if (themeMenuOpen && themeMenuRect().contains(mouseX, mouseY)) {
-            themeMenuScroll = Mth.clamp(themeMenuScroll - (int) Math.signum(delta) * layout().menuRowH(),
-                    0, themeMenuMaxScroll());
-            return true;
-        }
-        // 弹出层展开时，指针落在它上面就滚它自己（内容可能高过视口），不穿透给底下的列表
         if (sortMenuOpen && sortMenuRect().contains(mouseX, mouseY)) {
             sortMenuScroll = Mth.clamp(sortMenuScroll - (int) Math.signum(delta) * layout().menuRowH(),
                     0, sortMenuMaxScroll());
             return true;
         }
-        // 指针在候选面板内（但不在底部搜索框 / 排序按钮上）才翻列表，其余位置一律给相机缩放
-        if (candidateListVisible() && listRect().contains(mouseX, mouseY)
-                && !searchRect().contains(mouseX, mouseY) && !sortRect().contains(mouseX, mouseY)) {
+        if (!statsCollapsed && statAnimValue > 0.5f && activeStatPanelRect().contains(mouseX, mouseY)) {
+            statScroll -= (int) Math.signum(delta);
+            return true;
+        }
+        if (candidateListVisible() && drawerAnimValue > 0.5f && animatedListRect().contains(mouseX, mouseY)
+                && !animatedSearchRect().contains(mouseX, mouseY) && !animatedSortRect().contains(mouseX, mouseY)) {
             scroll -= (int) Math.signum(delta);
             return true;
         }
-        // 选中配件时：指针落在变化列上就滚它自己（可能超过一屏）
-        if (candidateListVisible() && !candidates.isEmpty()
-                && deltaColumnRect().contains(mouseX, mouseY)) {
-            deltaScroll -= (int) Math.signum(delta);
-            return true;
+        if (!OrbitCamera.isCloseupLocked()) {
+            OrbitCamera.addZoom((float) -delta * ZtConfig.ZOOM_STEP.get().floatValue());
         }
-        // 选中配件时：指针落在详情条左列就滚配件描述
-        if (candidateListVisible() && !candidates.isEmpty()
-                && attachColumnRect().contains(mouseX, mouseY)) {
-            attachScroll -= (int) Math.signum(delta);
-            return true;
-        }
-        // 概览态：指针落在详情条上就滚信息卡，滚的是指针所在的那一列
-        if (!candidateListVisible() && detailRect().contains(mouseX, mouseY) && infoHoverColumn >= 0) {
-            infoScroll[infoHoverColumn] -= (int) Math.signum(delta);
-            return true;
-        }
-        // 取负：滚轮向上推 = 拉近（枪变大）
-        OrbitCamera.addZoom((float) -delta * ZtConfig.ZOOM_STEP.get().floatValue());
         return true;
     }
 
-    /** 选中槽位（同一槽位再选一次退回概览态）。鼠标点槽位与数字键 1–6 都走这里。 */
+    /**
+     * 切换当前改装槽位：
+     * <ul>
+     *   <li>调用 TACZ 原生 {@link RefitTransform#changeRefitScreenView(AttachmentType)}，
+     *       平滑固定地移动到该槽位专属的配件特写视角（再次点击同一槽位或点 × 回到全身概览）；</li>
+     *   <li>进入特写态自动将轨道相机归位并锁定，避免残留拖拽偏转破坏特写构图；</li>
+     *   <li>原地更新搜索框与镭射滑条，抽屉平滑滑入/滑出无闪烁。</li>
+     * </ul>
+     */
     private void selectSlot(AttachmentType type) {
         IGun iGun = IGun.getIGunOrNull(gunStack());
         if (iGun != null && !iGun.allowAttachmentType(gunStack(), type)) {
             notify(I18n.get("gui.z_tweaks.refit.msg.slot_not_allowed", slotName(type)));
             return;
         }
-        if (RefitTransform.changeRefitScreenView(
-                type == RefitTransform.getCurrentTransformType() ? AttachmentType.NONE : type)) {
-            // 换槽位就是换一批配件，旧搜索词留着只会让人以为"列表怎么是空的"
-            this.searchQuery = "";
-            this.selected = 0;
-            this.scroll = 0;
-            this.init();
-        }
-    }
-
-    /**
-     * 调色输入自己收字符：只有"#RRGGBB"七个位，不挂 {@link EditBox} 反而更省事，
-     * 也免了与搜索框 / 命名框抢焦点。输入中把字符全吃掉，别漏给搜索框。
-     */
-    @Override
-    public boolean charTyped(char codePoint, int modifiers) {
-        if (accentEditing) {
-            char c = Character.toUpperCase(codePoint);
-            boolean hex = c >= '0' && c <= '9' || c >= 'A' && c <= 'F';
-            if (hex && accentText.length() < 7) {
-                accentText = accentText + c;
-                previewAccent();
+        AttachmentType next = (type == activeSlot) ? AttachmentType.NONE : type;
+        if (!RefitTransform.changeRefitScreenView(next)) {
+            // 若恰逢特写切镜动画中，先同步目标状态仍继续展开抽屉
+            if (RefitTransform.getCurrentTransformType() != next) {
+                RefitTransform.changeRefitScreenView(next);
             }
-            return true;
         }
-        return super.charTyped(codePoint, modifiers);
+        activeSlot = next;
+        OrbitCamera.setCloseupLocked(next != AttachmentType.NONE);
+        if (next != AttachmentType.NONE) {
+            drawerRenderSlot = next;
+            startDrawerAnim(true);
+            closePresetMenu();
+        } else {
+            startDrawerAnim(false);
+            VirtualAssembly.clear();
+        }
+        this.searchQuery = "";
+        this.selected = 0;
+        this.scroll = 0;
+        this.hoveredRow = -1;
+        this.hoveredAdapter = null;
+        this.hoveredVariant = null;
+        this.sortMenuOpen = false;
+        this.deltaGunId = null;
+
+        if (this.searchBox != null) {
+            removeWidget(this.searchBox);
+            this.searchBox = null;
+        }
+        if (this.laserSliders != null) {
+            removeWidget(this.laserSliders.getHueSlider());
+            removeWidget(this.laserSliders.getSaturationSlider());
+            this.laserSliders = null;
+        }
+        refreshSlotSubOptions();
+        addLaserSliders();
+        addSearchBox();
+        invalidateCandidates();
     }
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
-        // 搜索框聚焦时把按键交回给 super：本方法在 super 之前就吞掉了 1–6 / 上下键 /
-        // Enter / R / U，不早退的话输入框里连退格和方向键都用不了。
         if (searchBox != null && searchBox.isFocused()) {
-            return super.keyPressed(keyCode, scanCode, modifiers);
-        }
-        // 预设的名字输入框比一切都优先：不排在最前，下面的"ENTER = 安装"会先把回车吃掉
-        // （症状：保存预设时按回车，弹出来的是「没有可安装的候选配件」）。
-        // 调色输入排在最前：它只认退格 / 回车 / Esc，其余按键一律吃掉，免得回车被下面的"安装"抢走
-        if (accentEditing) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
-                ZtConfig.THEME_ACCENT.set(accentCommitted);
-                accentEditing = false;
-                ZtUi.refresh();
+                if (!searchQuery.isEmpty()) {
+                    searchBox.setValue("");
+                } else {
+                    searchBox.setFocused(false);
+                    this.setFocused(null);
+                }
+                return true;
+            }
+            if (keyCode == GLFW.GLFW_KEY_DOWN || keyCode == GLFW.GLFW_KEY_UP) {
+                if (!candidates.isEmpty()) {
+                    int step = keyCode == GLFW.GLFW_KEY_DOWN ? 1 : -1;
+                    selected = Math.floorMod(selected + step, candidates.size());
+                    samplesDirty = true;
+                    ensureSelectionVisible();
+                }
                 return true;
             }
             if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
-                if (pendingAccent() != null) {
-                    ZtConfig.SPEC.save();
-                    notify(I18n.get("gui.z_tweaks.theme.accent_applied", accentText));
-                }
-                accentEditing = false;
+                installSelected();
                 return true;
             }
-            if (keyCode == GLFW.GLFW_KEY_BACKSPACE && accentText.length() > 1) {
-                accentText = accentText.substring(0, accentText.length() - 1);
-                previewAccent();
-                return true;
-            }
-            return true;
+            return super.keyPressed(keyCode, scanCode, modifiers);
         }
-        if (namingPreset) {
+        if (presetMenuOpen && presetNameBox != null && presetNameBox.isFocused()) {
             if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
                 saveCurrentAsPreset();
                 return true;
             }
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
-                stopNaming();
+                closePresetMenu();
                 return true;
             }
-            // 其余按键交给输入框自己（退格、方向键、字符）
             return super.keyPressed(keyCode, scanCode, modifiers);
         }
-        // ESC 先收预设那一层（弹层 / 确认面板），而不是直接关界面
         if (keyCode == GLFW.GLFW_KEY_ESCAPE
-                && (presetMenuOpen || themeMenuOpen || accentEditing
-                || pendingPlan != null || pendingImport != null)) {
+                && (presetMenuOpen || sortMenuOpen || pendingPlan != null || pendingImport != null)) {
             closePresetMenu();
-            themeMenuOpen = false;
-            accentEditing = false;
+            sortMenuOpen = false;
             pendingPlan = null;
             pendingImport = null;
             return true;
         }
-        // 1–6 选槽位，上下键切换候选配件
         if (keyCode >= GLFW.GLFW_KEY_1 && keyCode <= GLFW.GLFW_KEY_6) {
-            List<AttachmentType> types = slotTypes();
             int index = keyCode - GLFW.GLFW_KEY_1;
-            if (index < types.size()) {
-                selectSlot(types.get(index));
+            if (index < SLOT_TYPES.size()) {
+                selectSlot(SLOT_TYPES.get(index));
             }
             return true;
         }
@@ -2822,7 +4045,7 @@ public class ZtRefitScreen extends GunRefitScreen {
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_R) {
-            OrbitCamera.reset();
+            OrbitCamera.smoothReset();
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
@@ -2844,6 +4067,16 @@ public class ZtRefitScreen extends GunRefitScreen {
         return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
+    // ---------------------------------------------------------------- 安装 / 卸下（完整支持创造直装 & 1.2.0 & Addon）
+
+    private boolean canInstallCandidate(Candidate entry, boolean creative, boolean liberate) {
+        if (entry.allow() != AllowState.OK || entry.locked()) {
+            return false;
+        }
+        return entry.invSlot() >= 0 || entry.external() != null || entry.virtualOem()
+                || liberate || creative;
+    }
+
     private void installSelected() {
         LocalPlayer player = getMinecraft().player;
         if (player == null || candidates.isEmpty()) {
@@ -2853,327 +4086,91 @@ public class ZtRefitScreen extends GunRefitScreen {
         Candidate entry = candidates.get(Math.min(selected, candidates.size() - 1));
         String blocked = blockedKey(entry.allow());
         if (blocked != null) {
-            // 护栏只有这一条，双击 / 安装按钮 / ENTER 都走它：不可安装的件在这里就停住，
-            // 不放音效、不发包。服务端那两个包都会静默拒绝（allowAttachment 不过就 return），
-            // 客户端要是照旧弹「已安装」，界面就会说装上了而枪上什么都没有。
             notify(I18n.get(blocked));
             return;
         }
+        if (entry.locked()) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.locked"));
+            return;
+        }
         ItemStack candidate = entry.stack();
-        int inventorySlot = entry.invSlot();
-        // TACZ Addon 的「随意配件」（Liberate）生效时，配件在它的**虚拟背包**里：把槽位号报给
-        // 服务端没用（服务端读的是自己那份真背包，取不到件就静默 return，见 issue #18）。
-        // 这条路上必须发**它的**包 —— 只带 枪槽位 + 配件 id。
+        AttachmentType type = activeSlot;
+        int hotbarSlot = player.getInventory().selected;
+
+        // 1) TACZ Addon「随意配件 / 解锁制」通道
         if (LiberateBridge.isActive(player)) {
             ResourceLocation id = attachmentIdOf(candidate);
-            if (id != null && LiberateBridge.install(player.getInventory().selected, id)) {
+            if (id != null && LiberateBridge.canInstallLiberated(player, gunStack(), id)
+                    && LiberateBridge.install(hotbarSlot, id)) {
                 SoundPlayManager.playerRefitSound(candidate, player, SoundManager.INSTALL_SOUND);
                 notify(I18n.get("gui.z_tweaks.refit.msg.installed", entry.name()));
             } else {
-                // 桥在这条路上失败了：如实说，别装作装上了
                 notify(I18n.get("gui.z_tweaks.refit.msg.liberate_unbridged"));
             }
             return;
         }
-        if (inventorySlot >= 0) {
-            AttachmentType type = RefitTransform.getCurrentTransformType();
-            // 与原生一致：声音在发包前就放（原生 GunRefitScreen 同款），不等服务端确认。
-            // 音效取自被装配件自己的 pack 定义，我们只负责触发。
+        // 2) 背包实物：走 TACZ 原生改装包
+        if (entry.invSlot() >= 0) {
             SoundPlayManager.playerRefitSound(candidate, player, SoundManager.INSTALL_SOUND);
-            NetworkHandler.CHANNEL.sendToServer(
-                    new ClientMessageRefitGun(inventorySlot, player.getInventory().selected, type));
+            NetworkHandler.CHANNEL.sendToServer(new ClientMessageRefitGun(entry.invSlot(), hotbarSlot, type));
             notify(I18n.get("gui.z_tweaks.refit.msg.installed", entry.name()));
             return;
         }
-        // 配件不在背包里，就没有能发给服务端的槽位坐标：ClientMessageRefitGun.handle 是拿
-        // inventory.getItem(attachmentSlotIndex) 去取配件的，服务端只认自己那份背包。
-        // 早先的写法是直接改客户端这份 NBT 假装装上，结果服务端毫不知情 —— 界面显示装了、
-        // 服务端还是空槽，两边分叉。真正的"悬停虚拟装配"要克隆枪栈再驱动渲染管线（计划 §3.2），
-        // 那属 M2；这里如实报错。
+        // 3) TACZ Addon 2.x 外部容器 / 精妙背包来源
+        if (entry.external() != null) {
+            if (LiberateBridge.installExternal(entry.external(), hotbarSlot)) {
+                SoundPlayManager.playerRefitSound(candidate, player, SoundManager.INSTALL_SOUND);
+                notify(I18n.get("gui.z_tweaks.refit.msg.installed", entry.name()));
+            } else {
+                notify(I18n.get("gui.z_tweaks.refit.msg.external_failed"));
+            }
+            return;
+        }
+        // 4) TACZ 1.2.0 原厂虚拟配件（生存模式下也可直接安装！）
+        if (entry.virtualOem()) {
+            ResourceLocation id = attachmentIdOf(candidate);
+            if (id != null) {
+                SoundPlayManager.playerRefitSound(candidate, player, SoundManager.INSTALL_SOUND);
+                Tacz120Compat.installVirtualOem(hotbarSlot, type, id);
+                notify(I18n.get("gui.z_tweaks.refit.msg.installed", entry.name()));
+                return;
+            }
+        }
+        // 5) 创造模式直接装配：通过 MC 原版创造栏同步包把改装后的枪写回服务端，实现创造模式 100% 任选！
+        if (player.isCreative() && getMinecraft().gameMode != null) {
+            ItemStack gunCopy = gunStack().copy();
+            IGun iGun = IGun.getIGunOrNull(gunCopy);
+            if (iGun != null && iGun.allowAttachment(gunCopy, candidate)) {
+                ItemStack toInstall = candidate.copy();
+                iGun.installAttachment(gunCopy, toInstall);
+                syncCreativeGun(player, hotbarSlot, gunCopy);
+                SoundPlayManager.playerRefitSound(toInstall, player, SoundManager.INSTALL_SOUND);
+                notify(I18n.get("gui.z_tweaks.refit.msg.installed", entry.name()));
+                return;
+            }
+        }
         notify(I18n.get("gui.z_tweaks.refit.msg.not_owned"));
     }
 
-    // ---------------------------------------------------------------- 预设的逻辑（issue #10）
-
-    /** 干跑里的一条"要装上"：槽位类型 + 背包槽位。 */
-    private record PlanEntry(AttachmentType type, int invSlot) {
+    /** 创造模式下将改好的枪械 ItemStack 同步至本地背包与服务端创造槽位。 */
+    private void syncCreativeGun(LocalPlayer player, int hotbarSlot, ItemStack updatedGun) {
+        player.getInventory().setItem(hotbarSlot, updatedGun);
+        if (getMinecraft().gameMode != null) {
+            getMinecraft().gameMode.handleCreativeModeItemAdd(
+                    updatedGun, InventoryMenu.USE_ROW_SLOT_START + hotbarSlot);
+        }
+        AttachmentPropertyManager.postChangeEvent(player, updatedGun);
+        VirtualAssembly.clear();
+        this.gunInfoId = null;
+        this.deltaGunId = null;
+        this.invalidateCandidates();
+        refreshSlotSubOptions();
     }
 
-    /** 干跑结果：这份预设在**当前**这把枪上会发生什么。 */
-    private record PresetPlan(PresetStore.Preset preset, List<PlanEntry> installs,
-                              List<AttachmentType> unloads, List<String> missing, boolean enoughSpace) {
-    }
-
-    private void openPresetMenu() {
-        presetMenuOpen = true;
-        presetMenuScroll = 0;
-        reloadPresets();
-    }
-
-    private void closePresetMenu() {
-        presetMenuOpen = false;
-        if (namingPreset) {
-            stopNaming();
-        }
-    }
-
-    private void reloadPresets() {
-        presets.clear();
-        ResourceLocation gunId = heldGunId();
-        if (gunId != null) {
-            presets.addAll(PresetStore.list(gunId));
-        }
-    }
-
-    private void clickPresetMenu(int key, int button) {
-        if (key >= 0 && key < presets.size()) {
-            // 从命名流程里点了一行预设：先把没写完的名字收掉，别让输入框留在屏幕上
-            stopNaming();
-            PresetStore.Preset preset = presets.get(key);
-            if (button == 1) {
-                // 右键 = 删除，与候选行的"右键 = 卸下"同一族手势
-                ResourceLocation gunId = heldGunId();
-                if (gunId != null && PresetStore.delete(gunId, preset.name)) {
-                    notify(I18n.get("gui.z_tweaks.refit.msg.preset_deleted", preset.name));
-                    reloadPresets();
-                }
-                return;
-            }
-            pendingPlan = planOf(preset);
-            presetMenuOpen = false;
-            return;
-        }
-        switch (key) {
-            case PM_SAVE -> startNaming();
-            case PM_IMPORT -> importFromClipboard();
-            case PM_EXPORT -> exportLastPreset();
-            default -> {
-            }
-        }
-    }
-
-    private void clickPresetConfirm(int row) {
-        if (row == PC_CANCEL) {
-            pendingPlan = null;
-            pendingImport = null;
-            return;
-        }
-        if (pendingPlan != null) {
-            applyPlan(pendingPlan);
-        } else if (pendingImport != null) {
-            PresetStore.Preset preset = pendingImport;
-            pendingImport = null;
-            if (PresetStore.save(preset)) {
-                lastPresetName = preset.name;
-                notify(I18n.get("gui.z_tweaks.refit.msg.preset_imported", preset.name));
-                reloadPresets();
-            } else {
-                notify(I18n.get("gui.z_tweaks.refit.msg.preset_write_failed"));
-            }
-        }
-    }
-
-    /**
-     * 干跑：这份预设在当前这把枪上要装几件、卸几件、缺几件，以及背包空位够不够。
-     *
-     * <p>空位那一项不是洁癖：卸下来的件要放得进背包，服务端才肯卸
-     * （{@code ClientMessageUnloadAttachment} 里 {@code inventory.add} 失败就整体不动）。</p>
-     *
-     * <p>口径是"预设即全集"：预设没提到的槽位就是要空，所以那边会进卸下列表。</p>
-     */
-    private PresetPlan planOf(PresetStore.Preset preset) {
-        List<PlanEntry> installs = new ArrayList<>();
-        List<AttachmentType> unloads = new ArrayList<>();
-        List<String> missing = new ArrayList<>();
-        ItemStack gun = gunStack();
-        IGun iGun = IGun.getIGunOrNull(gun);
-        LocalPlayer player = getMinecraft().player;
-        if (iGun == null || player == null) {
-            return new PresetPlan(preset, installs, unloads, missing, true);
-        }
-        Inventory inventory = player.getInventory();
-        for (AttachmentType type : slotTypes()) {
-            String want = preset.attachments.get(type.name());
-            if (!iGun.allowAttachmentType(gun, type)) {
-                // 枪包在白名单之外又收紧了：那边的预设内容只能算缺件，也别去动它现在的槽
-                if (want != null) {
-                    missing.add(nameOfId(want));
-                }
-                continue;
-            }
-            ItemStack installed = iGun.getAttachment(gun, type);
-            String have = installed.isEmpty() ? null : String.valueOf(attachmentIdOf(installed));
-            if (want == null) {
-                if (have != null) {
-                    unloads.add(type);
-                }
-                continue;
-            }
-            if (want.equals(have)) {
-                continue;   // 已经是它了，不发多余的包
-            }
-            ResourceLocation id = ResourceLocation.tryParse(want);
-            int slot = id == null ? -1 : findInventorySlot(inventory, id);
-            if (slot < 0) {
-                missing.add(nameOfId(want));
-            } else {
-                installs.add(new PlanEntry(type, slot));
-            }
-        }
-        int free = 0;
-        for (int i = 0; i < inventory.getContainerSize(); i++) {
-            if (inventory.getItem(i).isEmpty()) {
-                free++;
-            }
-        }
-        return new PresetPlan(preset, installs, unloads, missing, free >= unloads.size());
-    }
-
-    /** 应用：先卸后装（先腾地方）。走的包与单件那条路完全一样，服务端照常校验。 */
-    private void applyPlan(PresetPlan plan) {
-        LocalPlayer player = getMinecraft().player;
-        if (player == null) {
-            return;
-        }
-        int gunSlot = player.getInventory().selected;
-        for (AttachmentType type : plan.unloads()) {
-            NetworkHandler.CHANNEL.sendToServer(new ClientMessageUnloadAttachment(gunSlot, type));
-        }
-        for (PlanEntry entry : plan.installs()) {
-            NetworkHandler.CHANNEL.sendToServer(
-                    new ClientMessageRefitGun(entry.invSlot(), gunSlot, entry.type()));
-        }
-        lastPresetName = plan.preset().name;
-        pendingPlan = null;
-        notify(I18n.get("gui.z_tweaks.refit.msg.preset_applied",
-                String.valueOf(plan.installs().size()), String.valueOf(plan.unloads().size())));
-    }
-
-    private void startNaming() {
-        namingPreset = true;
-        overwriteArmed = false;
-        presetName = I18n.get("gui.z_tweaks.refit.preset.default", String.valueOf(presets.size() + 1));
-        Rect rect = presetNameRect();
-        EditBox box = new EditBox(this.font, rect.x(), rect.y(), rect.w(), rect.h(),
-                Component.translatable("gui.z_tweaks.refit.preset.name_hint"));
-        box.setMaxLength(24);
-        box.setValue(presetName);
-        box.setResponder(value -> {
-            presetName = value;
-            // 名字改了，上一次"再按一次覆盖"的授权作废
-            overwriteArmed = false;
-        });
-        presetNameBox = box;
-        addRenderableWidget(box);
-        // 不给焦点的话，打字的键会被 Screen 分给槽位快捷键，框里一个字都进不去
-        setInitialFocus(box);
-    }
-
-    private void stopNaming() {
-        if (presetNameBox != null) {
-            removeWidget(presetNameBox);
-            presetNameBox = null;
-        }
-        namingPreset = false;
-    }
-
-    /** 保存当前这把枪的装配。同名先要一次二次确认（回车再来一次就覆盖）。 */
-    private void saveCurrentAsPreset() {
-        ResourceLocation gunId = heldGunId();
-        ItemStack gun = gunStack();
-        IGun iGun = IGun.getIGunOrNull(gun);
-        if (gunId == null || iGun == null) {
-            return;
-        }
-        String name = presetName.trim();
-        if (name.isEmpty()) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_no_name"));
-            return;
-        }
-        if (PresetStore.exists(gunId, name) && !overwriteArmed) {
-            overwriteArmed = true;
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_exists", name));
-            return;
-        }
-        PresetStore.Preset preset = new PresetStore.Preset();
-        preset.gun = gunId.toString();
-        preset.name = name;
-        for (AttachmentType type : slotTypes()) {
-            ItemStack installed = iGun.getAttachment(gun, type);
-            ResourceLocation id = installed.isEmpty() ? null : attachmentIdOf(installed);
-            if (id != null) {
-                preset.attachments.put(type.name(), id.toString());
-            }
-        }
-        if (preset.attachments.isEmpty()) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_empty"));
-            return;
-        }
-        if (!PresetStore.save(preset)) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_write_failed"));
-            return;
-        }
-        lastPresetName = name;
-        stopNaming();
-        reloadPresets();
-        notify(I18n.get("gui.z_tweaks.refit.msg.preset_saved", name));
-    }
-
-    /** 导出"最近一份应用 / 保存的"预设为分享码，放进剪贴板。 */
-    private void exportLastPreset() {
-        PresetStore.Preset target = null;
-        for (PresetStore.Preset preset : presets) {
-            if (preset.name.equals(lastPresetName)) {
-                target = preset;
-            }
-        }
-        if (target == null) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_export_none"));
-            return;
-        }
-        String code = PresetStore.encode(target);
-        if (code == null) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_write_failed"));
-            return;
-        }
-        getMinecraft().keyboardHandler.setClipboard(code);
-        notify(I18n.get("gui.z_tweaks.refit.msg.preset_copied", target.name));
-    }
-
-    /** 导入：读剪贴板 → 解析 → 校验枪 id → 摆出预览等确认（不直接落盘）。 */
-    private void importFromClipboard() {
-        PresetStore.Preset preset;
-        try {
-            preset = PresetStore.decode(getMinecraft().keyboardHandler.getClipboard());
-        } catch (IllegalArgumentException e) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_bad_code"));
-            return;
-        }
-        String held = String.valueOf(heldGunId());
-        if (!preset.gun.equals(held)) {
-            notify(I18n.get("gui.z_tweaks.refit.msg.preset_wrong_gun", preset.gun, held));
-            return;
-        }
-        pendingImport = preset;
-        presetMenuOpen = false;
-    }
-
-    /** 配件 id → 显示名（缺件清单里用）。认不出来的就照原样显示 id。 */
-    private static String nameOfId(String id) {
-        return TimelessAPI.getClientAttachmentIndex(ResourceLocation.tryParse(id))
-                .map(index -> Component.translatable(index.getName()).getString())
-                .orElse(id);
-    }
-
-    /** 卸下当前选中槽位的配件（详情条的"卸下"按钮与 U 键）。 */
     private void unloadCurrent() {
-        unloadSlot(RefitTransform.getCurrentTransformType());
+        unloadSlot(activeSlot);
     }
 
-    /**
-     * 卸下指定槽位上的配件。按钮 / U 键 / 右键点底栏槽位三条路径共用同一份护栏，
-     * 免得到处各写一套判断后，"点了没反应"的原因在不同入口下说法不一。
-     */
     private void unloadSlot(AttachmentType type) {
         LocalPlayer player = getMinecraft().player;
         if (player == null) {
@@ -3189,80 +4186,493 @@ public class ZtRefitScreen extends GunRefitScreen {
             notify(I18n.get("gui.z_tweaks.refit.msg.overview"));
             return;
         }
-        // 右键能点到不支持的槽位（左键那条路已经在 selectSlot 里拦下了），这里补一道
         if (!iGun.allowAttachmentType(gun, type)) {
             notify(I18n.get("gui.z_tweaks.refit.msg.slot_not_allowed", slotName(type)));
             return;
         }
         ItemStack installed = iGun.getAttachment(gun, type);
         if (installed.isEmpty()) {
-            // 空槽位与"概览态"要分开报：右键点空槽还说"概览态"会让人以为点错了地方
             notify(I18n.get("gui.z_tweaks.refit.msg.nothing_to_unload"));
             return;
         }
-        // 与原生同款护栏：背包没空位就别发包。服务端那边是 inventory.add(配件) 返回 false
-        // 就**静默什么都不做**（连刷新包都不发），不预检的话点击会像没反应一样。
-        if (player.getInventory().getFreeSlot() == -1) {
+        boolean freeSpace = player.getInventory().getFreeSlot() != -1;
+        // 创造模式背包已满时也支持直接卸下（同步到服务端创造槽）
+        if (!LiberateBridge.isActive(player) && !freeSpace && !Tacz120Compat.isVirtualOemMarked(installed)) {
+            if (player.isCreative() && getMinecraft().gameMode != null) {
+                ItemStack gunCopy = gun.copy();
+                iGun.unloadAttachment(gunCopy, type);
+                syncCreativeGun(player, player.getInventory().selected, gunCopy);
+                SoundPlayManager.playerRefitSound(installed, player, SoundManager.UNINSTALL_SOUND);
+                notify(I18n.get("gui.z_tweaks.refit.msg.unloaded", slotName(type)));
+                return;
+            }
             notify(I18n.get("gui.tacz.gun_refit.unload.no_space"));
             return;
         }
-        // 与原生一致：卸载音效取自被卸下那个配件自己
         SoundPlayManager.playerRefitSound(installed, player, SoundManager.UNINSTALL_SOUND);
-        // 只发包：界面交给服务端回来的 ServerMessageRefreshRefitScreen 刷新（它会对
-        // 当前 GunRefitScreen 调 init()）。不再本地抢跑写 NBT —— 服务端一旦拒绝，
-        // 本地会一直显示"已卸下"。虚拟装配只是渲染件，与这里无关。
         NetworkHandler.CHANNEL.sendToServer(
                 new ClientMessageUnloadAttachment(player.getInventory().selected, type));
         notify(I18n.get("gui.z_tweaks.refit.msg.unloaded", slotName(type)));
     }
 
-    // ---------------------------------------------------------------- 小工具
+    // ---------------------------------------------------------------- 预设系统（支持原生 / 创造 / Liberate / 外部容器）
 
-    /**
-     * 候选列表里一行所需的全部信息（列表本身就是一份 {@code List<Candidate>}，不再拆成平行列表），
-     * 在 {@link #rebuildCandidates()} 里一次性算好：名字（本地化显示名，排序与绘制共用，
-     * 避免每行重复查索引）、模组命名空间、它在背包里的槽位（-1 = 背包里没有），
-     * 以及它对该参数的边际改善量（只在参数排序 / 筛选时算，见 {@link StatCatalog}）。
-     */
-    private record Candidate(ItemStack stack, int invSlot, AllowState allow, String name, String modId,
-                             double improvement) {
+    private record PlanEntry(AttachmentType type, int invSlot,
+                             @Nullable ResourceLocation liberateId,
+                             @Nullable LiberateBridge.ExternalCandidate external,
+                             @Nullable ResourceLocation virtualOemId,
+                             @Nullable ResourceLocation creativeId) {
     }
 
-    /**
-     * 能不能装（术语见 `CONTEXT.md`「不可安装」）。两档对应屏幕上两句不同的话：
-     * {@link #NOT_LISTED} 是"这一个装不上"，{@link #NO_WHITELIST} 是"这里什么也装不上"。
-     *
-     * <p>计划里原先列的三个原因（类型不允许 / 标签不匹配 / 配件锁）只有一个真会发生：
-     * {@code allowAttachment} 里没有类型检查（`AbstractGunItem.java:284` 就是一行标签匹配），
-     * 类型那层由"槽位本身合不合法"决定（不合法的槽位压暗、点了弹「不支持 X 槽位」，那些配件
-     * 压根进不了这个列表），配件锁是枪级标志（锁了就开不了改装界面）。</p>
-     */
+    private record PresetPlan(PresetStore.Preset preset, List<PlanEntry> installs,
+                              List<AttachmentType> unloads, List<String> missing, boolean enoughSpace) {
+    }
+
+    private record PresetView(PresetStore.Preset preset, PresetPlan plan,
+                              List<ItemStack> icons, List<Boolean> ownedFlags) {
+    }
+
+    private void openPresetMenu() {
+        presetMenuOpen = true;
+        presetMenuScroll = 0;
+        deleteArmedPreset = null;
+        pendingPlan = null;
+        pendingImport = null;
+        reloadPresets();
+        String base = headerGunName.isEmpty() ? "" : headerGunName + " ";
+        presetName = base + "#" + (presets.size() + 1);
+        mountPresetNameBox();
+    }
+
+    private void closePresetMenu() {
+        presetMenuOpen = false;
+        hoveredPresetIndex = -1;
+        deleteArmedPreset = null;
+        pendingPlan = null;
+        pendingImport = null;
+        unmountPresetNameBox();
+        VirtualAssembly.clear();
+    }
+
+    private void mountPresetNameBox() {
+        unmountPresetNameBox();
+        Rect rect = presetManagerInputRect();
+        EditBox box = new EditBox(this.font, rect.x() + 4, rect.y() + 2,
+                Math.max(8, rect.w() - 8), Math.max(8, rect.h() - 3),
+                Component.translatable("gui.z_tweaks.refit.preset.name_hint"));
+        box.setBordered(false);
+        box.setTextColor(TEXT);
+        box.setTextColorUneditable(TEXT_MUTED);
+        box.setMaxLength(28);
+        box.setValue(presetName);
+        box.setResponder(value -> presetName = value);
+        presetNameBox = box;
+        addWidget(box);
+    }
+
+    private void unmountPresetNameBox() {
+        if (presetNameBox != null) {
+            removeWidget(presetNameBox);
+            presetNameBox = null;
+        }
+    }
+
+    private void reloadPresets() {
+        presets.clear();
+        presetViews.clear();
+        ResourceLocation gunId = heldGunId();
+        if (gunId != null) {
+            presets.addAll(PresetStore.list(gunId));
+        }
+        for (PresetStore.Preset preset : presets) {
+            PresetPlan plan = planOf(preset);
+            Set<String> missingNames = new java.util.HashSet<>(plan.missing());
+            List<ItemStack> icons = new ArrayList<>();
+            List<Boolean> ownedFlags = new ArrayList<>();
+            for (AttachmentType st : SLOT_TYPES) {
+                String attIdStr = preset.attachments.get(st.name());
+                if (attIdStr == null) {
+                    continue;
+                }
+                ResourceLocation attId = ResourceLocation.tryParse(attIdStr);
+                if (attId == null) {
+                    continue;
+                }
+                icons.add(AttachmentItemBuilder.create().setId(attId).build());
+                ownedFlags.add(!missingNames.contains(nameOfId(attIdStr)));
+            }
+            presetViews.add(new PresetView(preset, plan, icons, ownedFlags));
+        }
+    }
+
+    private void applyOrConfirmPreset(PresetStore.Preset preset) {
+        PresetPlan plan = planOf(preset);
+        if (plan.missing().isEmpty() && plan.enoughSpace()) {
+            applyPlan(plan);
+            reloadPresets();
+            return;
+        }
+        pendingPlan = plan;
+    }
+
+    private void handleDeletePresetClick(PresetStore.Preset preset) {
+        long now = Util.getMillis();
+        if (preset.name.equals(deleteArmedPreset) && now <= deleteArmedUntil) {
+            ResourceLocation gunId = heldGunId();
+            deleteArmedPreset = null;
+            if (gunId != null && PresetStore.delete(gunId, preset.name)) {
+                notify(I18n.get("gui.z_tweaks.refit.msg.preset_deleted", preset.name));
+                reloadPresets();
+            }
+            return;
+        }
+        deleteArmedPreset = preset.name;
+        deleteArmedUntil = now + 3000L;
+    }
+
+    private void stripAllAttachments() {
+        LocalPlayer player = getMinecraft().player;
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        if (player == null || iGun == null) {
+            return;
+        }
+        List<AttachmentType> installedSlots = new ArrayList<>();
+        for (AttachmentType type : SLOT_TYPES) {
+            if (iGun.allowAttachmentType(gun, type) && !iGun.getAttachment(gun, type).isEmpty()) {
+                installedSlots.add(type);
+            }
+        }
+        if (installedSlots.isEmpty()) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.strip_none"));
+            return;
+        }
+        int hotbarSlot = player.getInventory().selected;
+        if (player.isCreative() && getMinecraft().gameMode != null) {
+            ItemStack gunCopy = gun.copy();
+            IGun copyGun = IGun.getIGunOrNull(gunCopy);
+            if (copyGun != null) {
+                for (AttachmentType type : installedSlots) {
+                    copyGun.unloadAttachment(gunCopy, type);
+                }
+                syncCreativeGun(player, hotbarSlot, gunCopy);
+                notify(I18n.get("gui.z_tweaks.refit.msg.stripped_all", String.valueOf(installedSlots.size())));
+                reloadPresets();
+                return;
+            }
+        }
+        if (!LiberateBridge.isActive(player)) {
+            int needSpace = 0;
+            for (AttachmentType type : installedSlots) {
+                if (!Tacz120Compat.isVirtualOemMarked(iGun.getAttachment(gun, type))) {
+                    needSpace++;
+                }
+            }
+            int free = 0;
+            Inventory inv = player.getInventory();
+            for (int i = 0; i < inv.getContainerSize(); i++) {
+                if (inv.getItem(i).isEmpty()) {
+                    free++;
+                }
+            }
+            if (free < needSpace) {
+                notify(I18n.get("gui.z_tweaks.refit.preset.no_space"));
+                return;
+            }
+        }
+        for (AttachmentType type : installedSlots) {
+            NetworkHandler.CHANNEL.sendToServer(new ClientMessageUnloadAttachment(hotbarSlot, type));
+        }
+        notify(I18n.get("gui.z_tweaks.refit.msg.stripped_all", String.valueOf(installedSlots.size())));
+        reloadPresets();
+    }
+
+    private void clickPresetConfirm(int row) {
+        if (row == PC_CANCEL) {
+            pendingPlan = null;
+            pendingImport = null;
+            return;
+        }
+        if (pendingPlan != null) {
+            applyPlan(pendingPlan);
+            reloadPresets();
+        } else if (pendingImport != null) {
+            PresetStore.Preset preset = pendingImport;
+            pendingImport = null;
+            if (PresetStore.save(preset)) {
+                lastPresetName = preset.name;
+                notify(I18n.get("gui.z_tweaks.refit.msg.preset_imported", preset.name));
+                reloadPresets();
+            } else {
+                notify(I18n.get("gui.z_tweaks.refit.msg.preset_write_failed"));
+            }
+        }
+    }
+
+    private PresetPlan planOf(PresetStore.Preset preset) {
+        List<PlanEntry> installs = new ArrayList<>();
+        List<AttachmentType> unloads = new ArrayList<>();
+        List<String> missing = new ArrayList<>();
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        LocalPlayer player = getMinecraft().player;
+        if (iGun == null || player == null) {
+            return new PresetPlan(preset, installs, unloads, missing, true);
+        }
+        Inventory inventory = player.getInventory();
+        boolean liberate = LiberateBridge.isActive(player);
+        boolean creative = player.isCreative();
+        Map<ResourceLocation, LiberateBridge.ExternalCandidate> externalById = new HashMap<>();
+        if (!liberate && LiberateBridge.externalReady()) {
+            for (LiberateBridge.ExternalCandidate ext : LiberateBridge.externalCandidates(this)) {
+                externalById.putIfAbsent(ext.id(), ext);
+            }
+        }
+        for (AttachmentType type : SLOT_TYPES) {
+            String want = preset.attachments.get(type.name());
+            if (!iGun.allowAttachmentType(gun, type)) {
+                if (want != null) {
+                    missing.add(nameOfId(want));
+                }
+                continue;
+            }
+            ItemStack installed = iGun.getAttachment(gun, type);
+            String have = installed.isEmpty() ? null : String.valueOf(attachmentIdOf(installed));
+            if (want == null) {
+                if (have != null) {
+                    unloads.add(type);
+                }
+                continue;
+            }
+            if (want.equals(have)) {
+                continue;
+            }
+            ResourceLocation id = ResourceLocation.tryParse(want);
+            if (id == null) {
+                missing.add(nameOfId(want));
+                continue;
+            }
+            ItemStack probe = AttachmentItemBuilder.create().setId(id).build();
+            if (!iGun.allowAttachment(gun, probe)) {
+                missing.add(nameOfId(want));
+                continue;
+            }
+            if (liberate) {
+                if (LiberateBridge.canInstallLiberated(player, gun, id)) {
+                    installs.add(new PlanEntry(type, -1, id, null, null, null));
+                } else {
+                    missing.add(nameOfId(want));
+                }
+                continue;
+            }
+            int slot = findInventorySlot(inventory, id);
+            if (slot >= 0) {
+                installs.add(new PlanEntry(type, slot, null, null, null, null));
+            } else {
+                LiberateBridge.ExternalCandidate ext = externalById.get(id);
+                if (ext != null && ext.type() == type) {
+                    installs.add(new PlanEntry(type, -1, null, ext, null, null));
+                } else if (Tacz120Compat.isVirtualOemAvailable(gun, iGun, type, id)) {
+                    installs.add(new PlanEntry(type, -1, null, null, id, null));
+                } else if (creative) {
+                    installs.add(new PlanEntry(type, -1, null, null, null, id));
+                } else {
+                    missing.add(nameOfId(want));
+                }
+            }
+        }
+        if (liberate || creative) {
+            return new PresetPlan(preset, installs, unloads, missing, true);
+        }
+        int needSpace = 0;
+        for (AttachmentType type : unloads) {
+            if (!Tacz120Compat.isVirtualOemMarked(iGun.getAttachment(gun, type))) {
+                needSpace++;
+            }
+        }
+        int free = 0;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            if (inventory.getItem(i).isEmpty()) {
+                free++;
+            }
+        }
+        return new PresetPlan(preset, installs, unloads, missing, free >= needSpace);
+    }
+
+    private void applyPlan(PresetPlan plan) {
+        LocalPlayer player = getMinecraft().player;
+        if (player == null) {
+            return;
+        }
+        int gunSlot = player.getInventory().selected;
+        boolean hasCreativeSteps = plan.installs().stream().anyMatch(e -> e.creativeId() != null);
+        if (hasCreativeSteps && player.isCreative()) {
+            // 创造模式一站式在克隆栈上完成整套预设并同步到服务端，避免与原生包并发覆盖
+            ItemStack gunCopy = gunStack().copy();
+            IGun iGun = IGun.getIGunOrNull(gunCopy);
+            if (iGun != null) {
+                for (AttachmentType type : plan.unloads()) {
+                    iGun.unloadAttachment(gunCopy, type);
+                }
+                for (PlanEntry entry : plan.installs()) {
+                    ResourceLocation id = entry.creativeId() != null ? entry.creativeId()
+                            : (entry.virtualOemId() != null ? entry.virtualOemId()
+                            : (entry.liberateId() != null ? entry.liberateId()
+                            : (entry.external() != null ? entry.external().id()
+                            : attachmentIdOf(player.getInventory().getItem(entry.invSlot())))));
+                    if (id != null) {
+                        iGun.installAttachment(gunCopy, AttachmentItemBuilder.create().setId(id).build());
+                    }
+                }
+                syncCreativeGun(player, gunSlot, gunCopy);
+            }
+        } else {
+            for (AttachmentType type : plan.unloads()) {
+                NetworkHandler.CHANNEL.sendToServer(new ClientMessageUnloadAttachment(gunSlot, type));
+            }
+            for (PlanEntry entry : plan.installs()) {
+                if (entry.liberateId() != null) {
+                    LiberateBridge.install(gunSlot, entry.liberateId());
+                } else if (entry.external() != null) {
+                    LiberateBridge.installExternal(entry.external(), gunSlot);
+                } else if (entry.virtualOemId() != null) {
+                    Tacz120Compat.installVirtualOem(gunSlot, entry.type(), entry.virtualOemId());
+                } else if (entry.invSlot() >= 0) {
+                    NetworkHandler.CHANNEL.sendToServer(
+                            new ClientMessageRefitGun(entry.invSlot(), gunSlot, entry.type()));
+                }
+            }
+        }
+        lastPresetName = plan.preset().name;
+        pendingPlan = null;
+        notify(I18n.get("gui.z_tweaks.refit.msg.preset_applied",
+                String.valueOf(plan.installs().size()), String.valueOf(plan.unloads().size())));
+    }
+
+    private void saveCurrentAsPreset() {
+        ResourceLocation gunId = heldGunId();
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        if (gunId == null || iGun == null) {
+            return;
+        }
+        String name = presetName.trim();
+        if (name.isEmpty()) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.preset_no_name"));
+            return;
+        }
+        PresetStore.Preset preset = new PresetStore.Preset();
+        preset.gun = gunId.toString();
+        preset.name = name;
+        for (AttachmentType type : SLOT_TYPES) {
+            ItemStack installed = iGun.getAttachment(gun, type);
+            ResourceLocation id = installed.isEmpty() ? null : attachmentIdOf(installed);
+            if (id != null) {
+                preset.attachments.put(type.name(), id.toString());
+            }
+        }
+        if (preset.attachments.isEmpty()) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.preset_empty"));
+            return;
+        }
+        if (!PresetStore.save(preset)) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.preset_write_failed"));
+            return;
+        }
+        lastPresetName = name;
+        reloadPresets();
+        String base = headerGunName.isEmpty() ? "" : headerGunName + " ";
+        presetName = base + "#" + (presets.size() + 1);
+        if (presetNameBox != null) {
+            presetNameBox.setValue(presetName);
+        }
+        notify(I18n.get("gui.z_tweaks.refit.msg.preset_saved", name));
+    }
+
+    private void exportPreset(PresetStore.Preset target) {
+        String code = PresetStore.encode(target);
+        if (code == null) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.preset_write_failed"));
+            return;
+        }
+        getMinecraft().keyboardHandler.setClipboard(code);
+        notify(I18n.get("gui.z_tweaks.refit.msg.preset_copied", target.name));
+    }
+
+    private void importFromClipboard() {
+        PresetStore.Preset preset;
+        try {
+            preset = PresetStore.decode(getMinecraft().keyboardHandler.getClipboard());
+        } catch (IllegalArgumentException e) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.preset_bad_code"));
+            return;
+        }
+        String held = String.valueOf(heldGunId());
+        if (!preset.gun.equals(held)) {
+            notify(I18n.get("gui.z_tweaks.refit.msg.preset_wrong_gun", preset.gun, held));
+            return;
+        }
+        pendingImport = preset;
+    }
+
+    // ---------------------------------------------------------------- 数据结构与小工具
+
+    private record Candidate(ItemStack stack, int invSlot, AllowState allow, String name, String modId,
+                             double improvement, @Nullable LiberateBridge.ExternalCandidate external,
+                             boolean virtualOem, boolean locked, boolean equipped) {
+    }
+
+    private record PillHit(int index, Rect rect, String label) {
+    }
+
+    private record CalloutNode(AttachmentType type, int hotkey, Rect box,
+                               float anchorX, float anchorY, float rawAnchorX, float rawAnchorY,
+                               boolean isTop, boolean anchorVisible, boolean anchorProjected) {
+    }
+
+    private record StatBarRow(String title, double basePct, double currentPct, double previewPct,
+                              double currentMod, double previewDelta, boolean positivelyBetter,
+                              String currentDisplay, String previewValue, String deltaText,
+                              boolean changed, boolean better) {
+    }
+
     private enum AllowState {
-        /** 能装。 */
         OK,
-        /** 枪有白名单，但不含这一个 —— 角标「装不上这个配件」。 */
         NOT_LISTED,
-        /** 枪压根没声明白名单 —— 整个槽位都是这一档，角标「这里装不了配件」。 */
         NO_WHITELIST
     }
 
-    /**
-     * 让下一帧重建候选列表并回到列表顶部。
-     *
-     * <p>"列表的输入变了"有三个入口（初始化/切槽位、搜索词、排序方式），原来各抄一份
-     * {@code cachedType = null; selected = 0; scroll = 0; samplesDirty = true;} ——
-     * 漏抄一处就是"改了不生效"，收敛成一个方法。</p>
-     */
+    @Nullable
+    private Candidate selectedCandidate() {
+        return candidates.isEmpty() ? null : candidates.get(Math.min(selected, candidates.size() - 1));
+    }
+
+    @Nullable
+    private static String blockedKey(AllowState allow) {
+        return switch (allow) {
+            case OK -> null;
+            case NOT_LISTED -> "gui.z_tweaks.refit.blocked.this";
+            case NO_WHITELIST -> "gui.z_tweaks.refit.blocked.slot";
+        };
+    }
+
+    private boolean liberateActive() {
+        return LiberateBridge.isActive(getMinecraft().player);
+    }
+
+    private boolean canUnload() {
+        AttachmentType type = activeSlot;
+        if (type == AttachmentType.NONE) {
+            return false;
+        }
+        ItemStack gun = gunStack();
+        IGun iGun = IGun.getIGunOrNull(gun);
+        return iGun != null && !iGun.getAttachment(gun, type).isEmpty();
+    }
+
     private void invalidateCandidates() {
         cachedType = null;
         samplesDirty = true;
-    }
-
-    /** 候选面板当前能显示几行。几何与 {@link #listRect()} 同源，不会与绘制漂移。 */
-    private int visibleRows() {
-        RefitLayout snapshot = layout();
-        return Math.max(1, (snapshot.list().h() - snapshot.listHeader() - snapshot.listFooter())
-                / snapshot.rowH());
     }
 
     private void ensureSelectionVisible() {
@@ -3274,27 +4684,6 @@ public class ZtRefitScreen extends GunRefitScreen {
         }
     }
 
-    /** 第一个不可安装的行下标；没有就返回 -1（分隔线画在它的上方）。 */
-    private int firstBlockedIndex() {
-        for (int i = 0; i < candidates.size(); i++) {
-            if (candidates.get(i).allow() != AllowState.OK) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /** 列表里有没有"枪压根没声明白名单"那一档的行 —— 有的话标题行也要说一次那句话。 */
-    private boolean hasNoWhitelistRows() {
-        for (Candidate c : candidates) {
-            if (c.allow() == AllowState.NO_WHITELIST) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** 手上这把枪的 id；拿不到给 null（{@link #whitelistEmpty} 把 null 当"未知"处理）。 */
     @Nullable
     private ResourceLocation heldGunId() {
         ItemStack gun = gunStack();
@@ -3302,12 +4691,16 @@ public class ZtRefitScreen extends GunRefitScreen {
         return iGun == null ? null : iGun.getGunId(gun);
     }
 
-    private Rect installRect() {
-        return layout().install();
+    @Nullable
+    private static ResourceLocation attachmentIdOf(ItemStack stack) {
+        IAttachment attachment = IAttachment.getIAttachmentOrNull(stack);
+        return attachment == null ? null : attachment.getAttachmentId(stack);
     }
 
-    private Rect unloadRect() {
-        return layout().unload();
+    private static String nameOfId(String id) {
+        return TimelessAPI.getClientAttachmentIndex(ResourceLocation.tryParse(id))
+                .map(index -> Component.translatable(index.getName()).getString())
+                .orElse(id);
     }
 
     private String nameOf(ItemStack stack) {
@@ -3319,471 +4712,6 @@ public class ZtRefitScreen extends GunRefitScreen {
                     .orElse(id.getPath());
         }
         return stack.getHoverName().getString();
-    }
-
-    /**
-     * 概览态信息卡：把 TACZ 枪械 tooltip 的每一行在详情条里自己画一遍，不整块渲染。
-     *
-     * <p>文案一律复用 TACZ 自己的 lang key（{@code tooltip.tacz.gun.*}），数值走
-     * {@link AttachmentDataUtils} 的离线计算 —— 与 TACZ 的 {@code ClientGunTooltip}
-     * 同一套来源，所以中英翻译、百分比口径都对得上。刻意不复制它的两个显示风格分支
-     * （按弹丸显示伤害、按百分比显示弹容）：那两个是 tooltip 的表现层选择，
-     * 我们这里是固定布局，只显示总伤害与 "当前/最大"。</p>
-     *
-     * <p>缓存是必须的：{@link AttachmentDataUtils} 每个方法都要遍历全部配件槽位重算，
-     * 类注释本身就写了"不应该频繁调用"。这里按枪 id + NBT 缓存，换枪或改装后自动重算。</p>
-     */
-    private void buildGunInfo() {
-        ItemStack gun = gunStack();
-        IGun iGun = IGun.getIGunOrNull(gun);
-        if (iGun == null) {
-            infoMain.clear();
-            infoStats.clear();
-            infoExtra.clear();
-            infoRows.clear();
-            gunInfoId = null;
-            gunInfoTag = null;
-            return;
-        }
-        ResourceLocation id = iGun.getGunId(gun);
-        CompoundTag tag = gun.getTag();
-        if (id.equals(gunInfoId) && Objects.equals(gunInfoTag, tag)) {
-            return;
-        }
-        gunInfoId = id;
-        gunInfoTag = tag == null ? null : tag.copy();
-        infoMain.clear();
-        infoStats.clear();
-        infoExtra.clear();
-        // 换了枪就回到各列顶部：上一把枪的滚动位置没有意义
-        Arrays.fill(infoScroll, 0);
-
-        CommonGunIndex index = TimelessAPI.getCommonGunIndex(id).orElse(null);
-        if (index == null) {
-            return;
-        }
-        GunData gunData = index.getGunData();
-        // 第一列：名字 + 描述（配色统一：数值白，描述灰）
-        infoMain.add(Component.literal(gun.getHoverName().getString()).withStyle(ChatFormatting.WHITE));
-
-        String tooltip = index.getPojo().getTooltip();
-        if (tooltip != null) {
-            int descLines = 0;
-            for (String part : I18n.get(tooltip).split("\n")) {
-                if (part.isBlank() || descLines >= 3) {
-                    continue;
-                }
-                infoMain.add(Component.literal(part).withStyle(ChatFormatting.GRAY));
-                descLines++;
-            }
-        }
-
-        // 第二列：参数卡。所有可比行都出自同一张 {@link #paramRows} 表 —— 顺序固定，
-        // 第三列（变化项）按同一顺序挑"不一样的行"，两列口径同源，不会出现"上面写 12.5、
-        // 下面按另一个口径比"（issue #7/#8）。
-        infoRows = paramRows(gun, iGun, gunData, index, baseCache(gun, gunData));
-        for (ParamRow row : infoRows) {
-            infoStats.add(row.line());
-        }
-        // 第三列：变化项。由候选件的预览驱动（issue #7 的形态、#9 的悬停驱动），
-        // 没预览时是空的 —— 空列比"显示一堆没变的数"干净。
-    }
-
-    /**
-     * 参数卡里可比的一行。
-     *
-     * <p>{@code key} 是 TACZ 的 lang key：{@code wholeLine} 为真时它是整行模板（数值包在 key 里，
-     * 如 {@code "%s 原版护甲穿透"}，拆不出标签与数值两段），为假时它是标签；{@code null} =
-     * 这一行只有值没有标签（弹药口径）。</p>
-     *
-     * <p>两种形态都要能在变化列里渲染成「旧 → 新」，所以整行模板那一类必须留着模板本身 ——
-     * 只存"渲染好的字符串"就没法把新值塞回去了。</p>
-     */
-    private record ParamRow(@Nullable String key, boolean wholeLine, String value, ChatFormatting valueFormat,
-                            double raw, boolean higherIsBetter) {
-
-        /** 参数卡（第二列）里的样子：标签灰 + 数值白。 */
-        Component line() {
-            Component v = Component.literal(value).withStyle(valueFormat);
-            if (key == null) {
-                return v;
-            }
-            return wholeLine ? Component.translatable(key, v) : label().append(v);
-        }
-
-        /** 变化列（第三列）里的样子：标签在前，数值换成「旧 → 新」，新值按好坏染色。 */
-        Component changeLine(ParamRow before) {
-            Component pair = Component.literal(before.value).withStyle(ChatFormatting.DARK_GRAY)
-                    .append(Component.literal(" → ").withStyle(ChatFormatting.GRAY))
-                    .append(Component.literal(value).withStyle(changeFormat(before)));
-            if (key == null) {
-                return pair;
-            }
-            // 整行模板那一类（"25% 原版护甲穿透" / "移动速度：25%"）在变化列里**不能原样套**：
-            // 模板把数值放在句首，套上去会写成"25% → 30% 原版护甲穿透"，看不出在说哪个参数。
-            // 这里把模板按空值渲染一次当标签用，再补分隔符（自带冒号的那些就不用补）。
-            return wholeLine ? wholeLabel().append(pair) : label().append(pair);
-        }
-
-        /** 整行模板去掉数值后的样子，充当变化列里的标签（分隔符规则与 {@link #label()} 同一条）。 */
-        private MutableComponent wholeLabel() {
-            return Component.literal(labelOf(I18n.get(key, ""))).withStyle(valueFormat);
-        }
-
-        /** 标签收尾 + 补分隔符：全角冒号后不再加空格（保持 TACZ 原生观感），半角冒号补一个空格，没有冒号补 {@code ": "}。 */
-        private static String labelOf(String raw) {
-            String trimmed = raw.trim();
-            if (trimmed.endsWith("：")) {
-                return trimmed;
-            }
-            return trimmed.endsWith(":") ? trimmed + " " : trimmed + ": ";
-        }
-
-        /**
-         * 新值的颜色：按"变大是变好还是变坏"判，和原型（`docs/prototypes/compare-panel.html`）
-         * 的 V1 一致 —— 那是这一列最省事的读法，不用先去第二列找原值。
-         */
-        private ChatFormatting changeFormat(ParamRow before) {
-            if (Double.isNaN(raw) || Double.isNaN(before.raw) || raw == before.raw) {
-                return ChatFormatting.WHITE;
-            }
-            return (raw > before.raw) == higherIsBetter ? ChatFormatting.GREEN : ChatFormatting.RED;
-        }
-
-        /**
-         * 参数卡里的标签：TACZ 的标签 key 有三种形态 —— {@code "伤害: "}（半角冒号 + 尾随空格）、
-         * {@code "经验等级："}（全角冒号）、{@code "射速"}（什么都没有）。统一成"标签 + 一个分隔 + 值"：
-         * 先收掉尾随空白，缺分隔符才补 {@code ": "} —— TACZ 的文案本身一个字不改。
-         *
-         * <p>（补这一步是必要的：不补的话 {@code "射速"} 会直接粘成 {@code 射速600rpm}；
-         * 而 {@code "伤害: "} 那种自带尾随空格的，判"有没有冒号"之前必须先 trim，否则会补成
-         * {@code 伤害: : }。）</p>
-         */
-        private MutableComponent label() {
-            return Component.literal(labelOf(I18n.get(key))).withStyle(ChatFormatting.GRAY);
-        }
-    }
-
-    /**
-     * 参数卡的全部可比行，**顺序固定**（issue #7：宁可稳定也不要抖）。
-     *
-     * <p>现有项之后接 issue #8 定的六项，顺序照 TACZ 原生属性条：开火模式 → 弹匣容量 →
-     * 射速 → 弹速 → 穿透 → 开镜时间。文案复用 TACZ 的 lang key，数值格式对齐各修饰器的
-     * 成品串（{@code %drpm} / {@code %dm/s} / {@code %d} / {@code %.2fs}）。</p>
-     *
-     * <p>取数分两类：能含配件派生的走 {@link AttachmentDataUtils}（它自己遍历全部配件槽），
-     * 纯枪械属性的走 {@link IGun} / {@link GunData}；能用属性缓存的优先用缓存
-     * —— {@code eval} 一次拿到的就是"当前生效值"，含配件。</p>
-     */
-    private static List<ParamRow> paramRows(ItemStack gun, IGun iGun, GunData gunData, CommonGunIndex index,
-                                            @Nullable AttachmentCacheProperty cache) {
-        List<ParamRow> rows = new ArrayList<>();
-        rows.add(new ParamRow(null, false, AmmoItemBuilder.create().setId(gunData.getAmmoId()).build()
-                .getHoverName().getString(), ChatFormatting.GRAY, Double.NaN, true));
-
-        int level = iGun.getLevel(gun);
-        String levelText;
-        if (level >= iGun.getMaxLevel()) {
-            levelText = String.format("%d (MAX)", level);
-        } else {
-            int toNext = iGun.getExpToNextLevel(gun);
-            int expCurrent = iGun.getExpCurrentLevel(gun);
-            // TACZ 原式是 int 整除后再乘 100f，非满级时恒为 0.0%；这里改成浮点除法
-            float percent = (toNext + expCurrent) == 0 ? 0f : expCurrent * 100f / (toNext + expCurrent);
-            levelText = String.format("%d (%.1f%%)", level, percent);
-        }
-        rows.add(new ParamRow("tooltip.tacz.gun.level", false, levelText, ChatFormatting.WHITE, level, true));
-        rows.add(new ParamRow("tooltip.tacz.gun.type", false,
-                I18n.get("tacz.type." + index.getType() + ".name"), ChatFormatting.WHITE, Double.NaN, true));
-
-        double damageValue = AttachmentDataUtils.getDamageWithAttachment(gun, gunData);
-        String damage = DAMAGE_FORMAT.format(damageValue);
-        ExplosionData explosion = gunData.getBulletData().getExplosionData();
-        if (explosion != null
-                && (AttachmentDataUtils.isExplodeEnabled(gun, gunData) || explosion.isExplode())) {
-            double extra = explosion.getDamage() * SyncConfig.DAMAGE_BASE_MULTIPLIER.get();
-            damage += " + " + DAMAGE_FORMAT.format(extra) + I18n.get("tooltip.tacz.gun.explosion");
-            // 爆炸那一截也算进数值：不然"装个带爆炸的配件"在变化列里看不出来
-            damageValue += extra;
-        }
-        rows.add(new ParamRow("tooltip.tacz.gun.damage", false, damage, ChatFormatting.WHITE, damageValue, true));
-
-        // 这三行的文案把数值包在 key 里（"25% 原版护甲穿透"），整行只有一种色；
-        // 移动速度是负面数值，整行用红
-        double armor = Mth.clamp(AttachmentDataUtils.getArmorIgnoreWithAttachment(gun, gunData), 0.0, 1.0);
-        rows.add(new ParamRow("tooltip.tacz.gun.armor_ignore", true, PERCENT_FORMAT.format(armor),
-                ChatFormatting.GRAY, armor, true));
-        double headShot = AttachmentDataUtils.getHeadshotMultiplier(gun, gunData);
-        rows.add(new ParamRow("tooltip.tacz.gun.head_shot_multiplier", true, PERCENT_FORMAT.format(headShot),
-                ChatFormatting.GRAY, headShot, true));
-        double moveSpeed = -SyncConfig.WEIGHT_SPEED_MULTIPLIER.get()
-                * AttachmentDataUtils.getWightWithAttachment(gun, gunData);
-        rows.add(new ParamRow("tooltip.tacz.gun.movement_speed", true, PERCENT_1_FORMAT.format(moveSpeed),
-                ChatFormatting.RED, moveSpeed, true));
-
-        // ---- 以下六项是 issue #8 补的；方向照各 modifier 自己的 positivelyBetter ----
-        rows.add(new ParamRow("gui.tacz.gun_refit.property_diagrams.fire_mode", false,
-                I18n.get("gui.tacz.gun_refit.property_diagrams."
-                        + iGun.getFireMode(gun).name().toLowerCase(Locale.ROOT)),
-                ChatFormatting.WHITE, Double.NaN, true));
-        int capacity = ammoCapacity(gun, gunData);
-        rows.add(new ParamRow("gui.tacz.gun_refit.property_diagrams.ammo_capacity", false,
-                String.valueOf(capacity), ChatFormatting.WHITE, capacity, true));
-        double rpm = numberOr(cache, "rpm", iGun.getRPM(gun));
-        rows.add(new ParamRow("gui.tacz.gun_refit.property_diagrams.rpm", false,
-                Math.round(rpm) + "rpm", ChatFormatting.WHITE, rpm, true));
-        double bulletSpeed = numberOr(cache, "ammo_speed", gunData.getBulletData().getSpeed());
-        rows.add(new ParamRow("gui.tacz.gun_refit.property_diagrams.ammo_speed", false,
-                Math.round(bulletSpeed) + "m/s", ChatFormatting.WHITE, bulletSpeed, true));
-        double pierce = numberOr(cache, "pierce", gunData.getBulletData().getPierce());
-        rows.add(new ParamRow("gui.tacz.gun_refit.property_diagrams.pierce", false,
-                String.valueOf(Math.round(pierce)), ChatFormatting.WHITE, pierce, true));
-        double ads = numberOr(cache, "ads", gunData.getAimTime());
-        rows.add(new ParamRow("gui.tacz.gun_refit.property_diagrams.ads", false,
-                String.format("%.2fs", ads), ChatFormatting.WHITE, ads, false));
-        return rows;
-    }
-
-    /**
-     * 弹匣容量（含配件），口径照抄 TACZ 原生属性条：**非开膛枪膛里那一发也算上**
-     * （{@code GunPropertyDiagrams} 的 {@code barrelBulletAmount}）。
-     */
-    private static int ammoCapacity(ItemStack gun, GunData gunData) {
-        int count = AttachmentDataUtils.getAmmoCountWithAttachment(gun, gunData);
-        boolean inBarrel = gunData.getBolt() != Bolt.OPEN_BOLT && gun != null
-                && IGun.getIGunOrNull(gun) != null && IGun.getIGunOrNull(gun).hasBulletInBarrel(gun);
-        return inBarrel ? count + 1 : count;
-    }
-
-    /**
-     * 从属性缓存里取一个参数值，取不到就退回枪械静态值。
-     *
-     * <p>{@code getCache} 的泛型是指向推断的（写错类型能编译、运行期才炸），所以这里不硬转：
-     * 只认 {@link Number}，其它（没有这个 modifier、或者值是别的类型）一律退回 fallback。</p>
-     */
-    private static double numberOr(@Nullable AttachmentCacheProperty cache, String modifierId, double fallback) {
-        if (cache == null) {
-            return fallback;
-        }
-        try {
-            return cache.getCache(modifierId) instanceof Number number ? number.doubleValue() : fallback;
-        } catch (Exception e) {
-            // getCache 对未注册的 id 会 NPE（它直接 get(...).getValue()），按"取不到"处理
-            return fallback;
-        }
-    }
-
-    /**
-     * 变化列（第三列）的内容：把"装上前"与"装上后"两张参数卡按同一顺序逐行比，只留显示值变了的行
-     * （issue #7：固定顺序、没变化的不出现、绝对双值、不画条形）。
-     *
-     * <p>调用方是 {@link #refreshPreview()} —— 它负责"要不要重算"（一次重算要跑两次
-     * {@link AttachmentDataUtils} 全量遍历与一次 {@code eval}，不能每帧来）。</p>
-     */
-    private void computeParamChanges(Candidate preview, ItemStack gun, IGun iGun) {
-        // 第二列可能还没为"当前这把枪"重建过（概览态才画卡，切槽后枪可能已经变样）：
-        // buildGunInfo 自带 枪 id + NBT 缓存，命中就什么都不做。
-        buildGunInfo();
-        if (infoRows.isEmpty()) {
-            return;
-        }
-        CommonGunIndex index = TimelessAPI.getCommonGunIndex(iGun.getGunId(gun)).orElse(null);
-        if (index == null) {
-            return;
-        }
-        // 装到克隆栈上算，不碰手上那把枪（与 measureImprovement、虚拟装配同一条路子）
-        ItemStack modified = gun.copy();
-        iGun.installAttachment(modified, preview.stack());
-        List<ParamRow> after = paramRows(modified, iGun, index.getGunData(), index,
-                baseCache(modified, index.getGunData()));
-        infoExtra.clear();
-        for (int i = 0; i < infoRows.size() && i < after.size(); i++) {
-            ParamRow before = infoRows.get(i);
-            ParamRow now = after.get(i);
-            if (!before.value().equals(now.value())) {
-                infoExtra.add(now.changeLine(before));
-            }
-        }
-    }
-
-    /**
-     * 画变化列一屏。行数可能比一屏多（一个红点 + 一个补偿器就有 7 项），所以这一列独立可滚 ——
-     * 滚轮落在它上面时滚它自己（见 {@link #mouseScrolled}）。
-     */
-    private void drawParamChanges(GuiGraphics graphics, int x, int width, int entryTop, int limit) {
-        List<FormattedCharSequence> lines = new ArrayList<>();
-        for (Component line : infoExtra) {
-            lines.addAll(this.font.split(line, width));
-        }
-        deltaScroll = Mth.clamp(deltaScroll, 0, Math.max(0, lines.size() - limit));
-        for (int i = deltaScroll; i < Math.min(lines.size(), deltaScroll + limit); i++) {
-            graphics.drawString(this.font, lines.get(i), x, entryTop + (i - deltaScroll) * 10, TEXT, false);
-        }
-    }
-
-    /** 变化列（第三列）的矩形：滚轮判定与绘制同源 —— 列位只从 detailColumnLeft 取。 */
-    private Rect deltaColumnRect() {
-        RefitLayout snapshot = layout();
-        return new Rect(detailColumnLeft(2), snapshot.detail().y(),
-                snapshot.detailColumnWidth(), snapshot.detail().h());
-    }
-
-    /**
-     * 把信息卡里的"三级灰阶"在画的时候换成活动调色板的墨色。
-     *
-     * <p>信息卡的行是预先拼好的 {@link Component}：WHITE / GRAY / DARK_GRAY 写死在文本样式里，
-     * 切到浅色主题（Win 经典）时那几档字就贴着浅底看不清。这里只映射这三档
-     * （{@code 0xFFFFFF → TEXT}、{@code 0xAAAAAA → TEXT_DIM}、{@code 0x555555 → TEXT_MUTED}），
-     * 其余颜色 —— 红绿黄这些语义色 —— 原样保留，所以"移动速度变红"这类含义不会被一起洗掉。
-     * 深色主题下三档的映射值本来就与它们几乎同色，等于没变。</p>
-     */
-    private static FormattedCharSequence recolorInk(FormattedCharSequence line) {
-        return sink -> line.accept((index, style, codePoint) -> {
-            var color = style.getColor();
-            int rgb = color == null ? -1 : color.getValue();
-            int mapped = switch (rgb) {
-                case 0xFFFFFF -> TEXT;
-                case 0xAAAAAA -> TEXT_DIM;
-                case 0x555555 -> TEXT_MUTED;
-                default -> -1;
-            };
-            return sink.accept(index, mapped == -1 ? style : style.withColor(mapped), codePoint);
-        });
-    }
-
-    /**
-     * 三列铺进详情条，各列独立滚动，文字按主题的 {@code info_font_scale}（默认 0.8）缩放。
-     *
-     * <p>缩放靠 {@code pose.scale}，所以坐标全在"局部空间"里：列宽要先除以缩放系数
-     * 换算成局部宽度再交给 {@code font.split}，否则折行位置会算错。</p>
-     */
-    private void drawGunInfo(GuiGraphics graphics, int x, int y, int width, int mouseX, int mouseY) {
-        buildGunInfo();
-        float shareTotal = 0f;
-        for (float share : INFO_COLUMN_SHARE) {
-            shareTotal += share;
-        }
-        int usable = width - 12;
-        float screenUnit = usable / shareTotal;
-        float scale = layout().infoScale();
-        float localUnit = screenUnit / scale;
-
-        // 指针在哪一列：滚轮据此决定滚哪一列（屏幕坐标，不受缩放影响）
-        infoHoverColumn = -1;
-        float screenLeft = x + 6;
-        for (int c = 0; c < INFO_COLUMNS; c++) {
-            if (mouseX >= screenLeft && mouseX < screenLeft + INFO_COLUMN_SHARE[c] * screenUnit) {
-                infoHoverColumn = c;
-                break;
-            }
-            screenLeft += INFO_COLUMN_SHARE[c] * screenUnit;
-        }
-
-        List<List<Component>> columns = List.of(infoMain, infoStats, infoExtra);
-        infoColumnLines = new int[INFO_COLUMNS];
-        // 三列之间的软引导线：画在屏幕空间（不跟 0.8 缩放），只分栏不抢字
-        int guideTop = y + 5;
-        int guideBottom = y + layout().detail().h() - 5;
-        float boundary = x + 6;
-        for (int c = 0; c < INFO_COLUMNS - 1; c++) {
-            boundary += INFO_COLUMN_SHARE[c] * screenUnit;
-            int sep = (int) boundary;
-            graphics.fill(sep, guideTop, sep + 1, guideBottom, DIVIDER_SOFT);
-        }
-        PoseStack pose = graphics.pose();
-        pose.pushPose();
-        pose.translate(x + 6, y + 5, 0);
-        pose.scale(scale, scale, 1f);
-        float localLeft = 0f;
-        for (int c = 0; c < INFO_COLUMNS; c++) {
-            float localWidth = INFO_COLUMN_SHARE[c] * localUnit;
-            List<FormattedCharSequence> lines = new ArrayList<>();
-            for (Component line : columns.get(c)) {
-                lines.addAll(this.font.split(line, (int) (localWidth - 6)));
-            }
-            infoColumnLines[c] = lines.size();
-            infoScroll[c] = Mth.clamp(infoScroll[c], 0, Math.max(0, lines.size() - INFO_ROWS));
-            for (int i = infoScroll[c]; i < Math.min(lines.size(), infoScroll[c] + INFO_ROWS); i++) {
-                graphics.drawString(this.font, recolorInk(lines.get(i)), (int) localLeft,
-                        (i - infoScroll[c]) * INFO_LINE_H, TEXT, false);
-            }
-            localLeft += localWidth;
-        }
-        pose.popPose();
-    }
-
-    /** 详情条矩形：概览态下滚轮落在这里才滚信息卡。 */
-    private Rect detailRect() {
-        return layout().detail();
-    }
-
-    /** 详情条左列（配件名字 + 描述）矩形：选中配件时滚轮落在这里才滚描述。 */
-    private Rect attachColumnRect() {
-        Rect detail = layout().detail();
-        return new Rect(detail.x(), detail.y(), layout().detailLeftWidth(), detail.h());
-    }
-
-    /**
-     * 配件卡的左列（名字 + 描述）：排版与概览态信息卡对齐 —— 按主题的 {@code info_font_scale} 缩放、
-     * 按列宽换行、滚轮可翻。
-     *
-     * <p>名字仍用强调色而不是白色：它标的是"当前查看的配件"，跟候选列表的选中态呼应。
-     * 换配件时滚动回到顶部（用名字 + 下标当键，换槽位由 {@link #init()} 归零）。</p>
-     */
-    private void drawAttachmentInfo(GuiGraphics graphics, int x, int y, int columnWidth) {
-        Candidate entry = previewCandidate();
-        if (entry == null) {
-            return;
-        }
-        ItemStack candidate = entry.stack();
-        String key = nameOf(candidate) + "@" + entry.invSlot() + "@" + entry.allow();
-        if (!key.equals(attachKey)) {
-            attachKey = key;
-            attachScroll = 0;
-        }
-        String blocked = blockedKey(entry.allow());
-        List<Component> lines = new ArrayList<>();
-        lines.add(Component.literal(nameOf(candidate)).withStyle(ChatFormatting.AQUA));
-        // issue #9 的细则 1：必须标出"预览：<件名>"。3D 能自证（枪上真多了个瞄具），数字不能；
-        // 而游戏里"数值变了"的默认解释是"已经生效"，最坏的误解是以为装上了、关掉界面才发现白高兴。
-        lines.add(Component.literal(I18n.get("gui.z_tweaks.refit.preview", nameOf(candidate)))
-                .withStyle(ChatFormatting.YELLOW));
-        if (blocked != null) {
-            // 不可安装的件在这一列只讲"这是什么"与"为什么装不上"（与行内角标同一串字）；
-            // Pros/Cons 与参数不给 —— 见 computeProsCons。
-            lines.add(Component.literal(I18n.get(blocked)).withStyle(ChatFormatting.RED));
-        }
-        for (String desc : describe(candidate)) {
-            lines.add(Component.literal(desc).withStyle(ChatFormatting.GRAY));
-        }
-        for (int i = 0; i < Math.min(2, neutral.size()); i++) {
-            lines.add(Component.literal(I18n.get("gui.z_tweaks.refit.neutral", neutral.get(i)))
-                    .withStyle(ChatFormatting.DARK_GRAY));
-        }
-        if (ZtConfig.DEBUG_SAMPLES.get()) {
-            for (String sample : samples) {
-                lines.add(Component.literal(I18n.get("gui.z_tweaks.refit.native", sample))
-                        .withStyle(ChatFormatting.DARK_GRAY));
-            }
-        }
-
-        graphics.renderItem(candidate, x + 6, y + 5);
-        float scale = layout().infoScale();
-        int rows = Math.max(1, (int) ((layout().detail().h() - 12) / (INFO_LINE_H * scale)));
-        List<FormattedCharSequence> wrapped = new ArrayList<>();
-        for (Component line : lines) {
-            wrapped.addAll(this.font.split(line, (int) ((columnWidth - 32) / scale)));
-        }
-        attachScroll = Mth.clamp(attachScroll, 0, Math.max(0, wrapped.size() - rows));
-        PoseStack pose = graphics.pose();
-        pose.pushPose();
-        pose.translate(x + 26, y + 5, 0);
-        pose.scale(scale, scale, 1f);
-        for (int i = attachScroll; i < Math.min(wrapped.size(), attachScroll + rows); i++) {
-            graphics.drawString(this.font, recolorInk(wrapped.get(i)), 0,
-                    (i - attachScroll) * INFO_LINE_H, TEXT, false);
-        }
-        pose.popPose();
     }
 
     private List<String> describe(ItemStack stack) {
@@ -3803,7 +4731,6 @@ public class ZtRefitScreen extends GunRefitScreen {
                 }
             }
         });
-        // 没有描述 key 就什么都不显示（不占位、不造假文案）
         return lines;
     }
 
@@ -3814,10 +4741,6 @@ public class ZtRefitScreen extends GunRefitScreen {
         return this.font.plainSubstrByWidth(text, Math.max(0, width - 6)) + "...";
     }
 
-    /**
-     * 槽位的本地化名称：优先用附属自带的短名（zh_cn/en_us 里都有），
-     * 缺失时（比如其它语言）退回 TACZ 官方的槽位译名，最后才是枚举名。
-     */
     private static String slotName(AttachmentType type) {
         String suffix = type.name().toLowerCase(Locale.ROOT);
         String own = "gui.z_tweaks.refit.slot." + suffix;
@@ -3831,23 +4754,12 @@ public class ZtRefitScreen extends GunRefitScreen {
         return suffix;
     }
 
-    /** 槽位间距：至少能放下最宽的本地化槽位名，同时不让整条超出屏幕。 */
-    private int slotStep(List<AttachmentType> types, int slot, int pad) {
-        int widest = 0;
-        for (AttachmentType type : types) {
-            widest = Math.max(widest, this.font.width(slotName(type)));
-        }
-        int wanted = Math.max(slot + 2, widest + 6);
-        int affordable = Math.max(slot + 2, (this.width - pad * 2 - 8) / Math.max(1, types.size()));
-        return Math.min(wanted, affordable);
-    }
-
     private static String fmt(float value) {
         return String.format("%.2f", value);
     }
 
     private void notify(String message) {
         popup = message;
-        popupUntil = System.currentTimeMillis() + 2500L;
+        popupUntil = System.currentTimeMillis() + 2600;
     }
 }
